@@ -143,25 +143,36 @@ serve(async (req) => {
 
       console.log(`Tote request ${toteRequest.id} → scheduled (booking: ${bookingUid})`);
 
-      // Email student drop-off confirmation
+      // Email student confirmation — drop-off or pick-up depending on tote request status
       if (resendKey && toteRequest.student_email) {
         const firstName      = (attendeeName || toteRequest.student_name || 'there').split(' ')[0];
-        const dropoffDisplay = startTime ? formatPickupTime(startTime) : 'your scheduled time';
+        const timeDisplay    = startTime ? formatPickupTime(startTime) : 'your scheduled time';
+        const isPickupBooking = toteRequest.status === "tote_out";
 
-        await sendEmail(
-          resendKey,
-          toteRequest.student_email,
-          "Tote Drop-off Confirmed — Campus Reclaimed",
-          emailWrap(`
+        const confirmSubject = isPickupBooking
+          ? "Tote Pick-Up Confirmed — Campus Reclaimed"
+          : "Tote Drop-off Confirmed — Campus Reclaimed";
+
+        const confirmBody = isPickupBooking
+          ? `
             <p>Hi ${firstName},</p>
-            <p>Your Reclaim Tote drop-off has been confirmed for <strong>${dropoffDisplay}</strong>.</p>
+            <p>Your Reclaim Tote pick-up has been confirmed for <strong>${timeDisplay}</strong>.</p>
+            <p>Our ambassador will meet you at the scheduled time to collect your tote and items.</p>
+            <p>If you need to cancel or reschedule, please reply to this email or contact us directly at <a href="mailto:info@campusreclaimed.com">info@campusreclaimed.com</a> and we'll take care of it for you.</p>
+            <p>Thank you for choosing Campus Reclaimed!</p>
+            <p>Best,<br>The Campus Reclaimed Team</p>
+          `
+          : `
+            <p>Hi ${firstName},</p>
+            <p>Your Reclaim Tote drop-off has been confirmed for <strong>${timeDisplay}</strong>.</p>
             <p>Our ambassador will meet you outside your residence hall at that time to deliver your tote.</p>
             <p>After this, you'll receive another email with instructions for filling it and scheduling your pick-up.</p>
             <p>If you need to cancel or reschedule, please reply to this email or contact us directly at <a href="mailto:info@campusreclaimed.com">info@campusreclaimed.com</a> and we'll take care of it for you.</p>
             <p>Thank you for choosing Campus Reclaimed!</p>
             <p>Best,<br>The Campus Reclaimed Team</p>
-          `)
-        );
+          `;
+
+        await sendEmail(resendKey, toteRequest.student_email, confirmSubject, emailWrap(confirmBody));
       }
 
       return json({ success: true, action: "scheduled", tote_request_id: toteRequest.id });
@@ -238,10 +249,10 @@ serve(async (req) => {
       if (toteRequest.assigned_to) {
         const { data: amb } = await supabase
           .from('ambassador_profiles')
-          .select('calcom_url')
+          .select('calcom_url, calcom_pickup_url')
           .eq('id', toteRequest.assigned_to)
           .maybeSingle();
-        const rawUrl = amb?.calcom_url || null;
+        const rawUrl = (isPickupCancellation ? amb?.calcom_pickup_url : null) || amb?.calcom_url || null;
         if (rawUrl) {
           try {
             const bookingUrl = new URL(rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`);
