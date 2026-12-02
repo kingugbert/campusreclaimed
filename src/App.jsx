@@ -300,7 +300,7 @@ function App() {
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
       setSession(session);
-      setUserRole(session?.user?.user_metadata?.role || 'admin');
+      setUserRole(session?.user?.user_metadata?.role || 'ambassador');
       setAuthLoading(false);
     });
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
@@ -309,7 +309,7 @@ function App() {
         setSession(session);
       } else {
         setSession(session);
-        setUserRole(session?.user?.user_metadata?.role || 'admin');
+        setUserRole(session?.user?.user_metadata?.role || 'ambassador');
       }
     });
     return () => subscription.unsubscribe();

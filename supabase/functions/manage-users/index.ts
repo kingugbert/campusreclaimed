@@ -45,7 +45,7 @@ serve(async (req) => {
 
     // Only admin role may call this function
     const role = caller.user_metadata?.role;
-    if (role && role !== 'admin') return json({ error: "Forbidden — admin only" }, 403);
+    if (role !== 'admin') return json({ error: "Forbidden — admin only" }, 403);
 
     // ── Admin client (service role, bypasses RLS) ─────────────
     const admin = createClient(supabaseUrl, serviceKey);
@@ -117,11 +117,25 @@ serve(async (req) => {
       const { data: link, error: linkErr } = await admin.auth.admin.generateLink({
         type:  "recovery",
         email: target,
+        options: { redirectTo: "https://92mauwn4py.us-east-1.awsapprunner.com" },
       });
       if (linkErr) return json({ error: linkErr.message }, 500);
 
       console.log(`Admin ${caller.email} reset password for: ${target}`);
       return json({ success: true, reset_link: link.properties?.action_link });
+    }
+
+    // ── SET PASSWORD (admin directly sets a known password) ───────
+    if (action === "set_password") {
+      const { userId, password } = body;
+      if (!userId || !password) return json({ error: "userId and password are required" }, 400);
+      if (password.length < 8) return json({ error: "Password must be at least 8 characters" }, 400);
+
+      const { error: updateErr } = await admin.auth.admin.updateUserById(userId, { password });
+      if (updateErr) return json({ error: updateErr.message }, 500);
+
+      console.log(`Admin ${caller.email} set password for user: ${userId}`);
+      return json({ success: true });
     }
 
     return json({ error: `Unknown action: ${action}` }, 400);
