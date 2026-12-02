@@ -114,7 +114,7 @@ serve(async (req) => {
 
         let query = supabase
           .from("donation_items")
-          .select("id, status, uploaded_by, payout_percentage, agreement_type, item_description, donation_id");
+          .select("id, status, uploaded_by, ambassador_id, payout_percentage, agreement_type, item_description, donation_id");
         if (variantId) query = query.eq("shopify_variant_id", variantId);
         else query = query.eq("shopify_product_id", productId);
 
@@ -134,11 +134,11 @@ serve(async (req) => {
           let ambassadorId: string | null = null;
           let ambassadorCommission: number | null = null;
 
-          if (match.uploaded_by && match.agreement_type === 'consignment' && shopifyPayout !== null) {
+          if (match.ambassador_id && match.agreement_type === 'consignment' && shopifyPayout !== null) {
             const { data: ambProfile } = await supabase
               .from("ambassador_profiles")
               .select("id, commission_rate")
-              .eq("id", match.uploaded_by)
+              .eq("id", match.ambassador_id)
               .maybeSingle();
 
             if (ambProfile) {

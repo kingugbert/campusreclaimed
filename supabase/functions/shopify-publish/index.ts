@@ -119,7 +119,7 @@ function buildBodyHtml(item: Record<string, unknown>): string {
 
 function buildTags(item: Record<string, unknown>): string[] {
   const meta = (item.metadata as Record<string, string>) || {};
-  const tags = ['campus-reclaimed', 'donation'];
+  const tags = ['campus-reclaimed'];
   if (item.category)       tags.push((item.category as string).toLowerCase().replace(/\s+/g, '-'));
   if (meta.subcategory)    tags.push(meta.subcategory.toLowerCase().replace(/[^a-z0-9]+/g, '-'));
   if (meta.gender)         tags.push(meta.gender.toLowerCase());
