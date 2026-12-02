@@ -103,6 +103,7 @@ serve(async (req) => {
       console.log(`Order ${orderId} | Buyer: ${buyerName} | Total: $${payload.total_price}`);
 
       let processedCount = 0;
+      let shopifyPayout: number | null = null;
 
       for (const lineItem of lineItems) {
         const productId = lineItem.product_id?.toString();
@@ -110,7 +111,7 @@ serve(async (req) => {
         if (!productId && !variantId) continue;
 
         // ── Use only the line item price (excludes shipping) ──
-        const shopifyPayout = lineItem.price ? parseFloat(lineItem.price) : null;
+        shopifyPayout = lineItem.price ? parseFloat(lineItem.price) : null;
 
         let query = supabase
           .from("donation_items")

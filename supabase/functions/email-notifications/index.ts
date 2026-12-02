@@ -76,7 +76,7 @@ serve(async (req) => {
     const byDonor = new Map<string, { name: string; email: string; items: typeof items }>();
     for (const item of items) {
       const donor = item.donation.donor;
-      const entry = byDonor.get(donor.id) || { name: donor.donor_name, email: donor.donor_email, items: [] };
+      const entry = byDonor.get(donor.id) || { name: donor.donor_name || 'there', email: donor.donor_email, items: [] };
       entry.items.push(item);
       byDonor.set(donor.id, entry);
     }
