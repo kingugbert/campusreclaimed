@@ -525,7 +525,7 @@ serve(async (req) => {
     // ── Assign to least-loaded active ambassador ──────────────
     const { data: allAmbs } = await supabase
       .from("ambassador_profiles")
-      .select("id, full_name, email, calcom_url")
+      .select("id, full_name, email, calcom_url, last_assigned_at")
       .eq("active", true);
 
     let assignedTo:  string | null = null;
@@ -553,17 +553,21 @@ serve(async (req) => {
         }
       });
 
-      // On a load tie, prefer the ambassador whose most recent open request is oldest
-      // (i.e., who has been waiting longest for a new assignment)
+      // On a load tie, prefer the ambassador who was assigned longest ago (round-robin)
       const leastLoaded = allAmbs.reduce((best, amb) => {
         const ambLoad = loadMap[amb.id] ?? 0;
         const bestLoad = loadMap[best.id] ?? 0;
         if (ambLoad < bestLoad) return amb;
         if (ambLoad > bestLoad) return best;
-        // Tie-break: oldest most-recent-request timestamp wins (no request at all beats any timestamp)
+        // Tie-break: use open-request recency first, then last_assigned_at
+        // Ambassador with no open requests and oldest last assignment gets priority
         const ambLast = lastRequestMap[amb.id] ?? '';
         const bestLast = lastRequestMap[best.id] ?? '';
-        return ambLast < bestLast ? amb : best;
+        if (ambLast !== bestLast) return ambLast < bestLast ? amb : best;
+        // Final tie-break: whoever was assigned least recently (or never assigned)
+        const ambAssigned = amb.last_assigned_at ?? '';
+        const bestAssigned = best.last_assigned_at ?? '';
+        return ambAssigned < bestAssigned ? amb : best;
       });
 
       assignedTo    = leastLoaded.id;
@@ -592,6 +596,14 @@ serve(async (req) => {
     if (reqErr) throw new Error(`Failed to create tote request: ${reqErr.message}`);
     const toteNumber = request.id.slice(0, 8).toUpperCase();
     console.log(`Created tote request: ${toteNumber} → assigned to ${ambName}`);
+
+    // Update last_assigned_at for the chosen ambassador so round-robin works correctly
+    if (assignedTo) {
+      await supabase
+        .from("ambassador_profiles")
+        .update({ last_assigned_at: new Date().toISOString() })
+        .eq("id", assignedTo);
+    }
 
     // ── Send emails ───────────────────────────────────────────
     if (resendKey) {
