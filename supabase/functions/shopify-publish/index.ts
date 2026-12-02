@@ -222,8 +222,8 @@ serve(async (req) => {
         metafields: buildMetafields(item),
         variants: [{
           price: price.toString(),
-          compare_at_price: (body.retail_price != null && parseFloat(body.retail_price) > parseFloat(price))
-            ? body.retail_price.toString()
+          compare_at_price: (body.compare_at_price != null && parseFloat(body.compare_at_price) > parseFloat(price))
+            ? parseFloat(body.compare_at_price).toFixed(2)
             : null,
           inventory_quantity: 1,
           inventory_management: "shopify",
@@ -296,6 +296,7 @@ serve(async (req) => {
 
     const dbUpdate: Record<string, unknown> = { status: "listed", shopify_product_id: shopifyProductId, shopify_variant_id: shopifyVariantId, price: price };
     if (body.retail_price != null) dbUpdate.retail_price = body.retail_price;
+    if (body.compare_at_price != null) dbUpdate.compare_at_price = body.compare_at_price;
     const { error: updateError } = await supabase.from("donation_items").update(dbUpdate).eq("id", itemId);
 
     if (updateError) {

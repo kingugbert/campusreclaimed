@@ -365,7 +365,7 @@ function App() {
   const [statusFilter, setStatusFilter]   = useState('all'); // 'all' | 'in_storage' | 'listed' | 'sold'
   const [categoryFilter, setCategoryFilter] = useState('all'); // 'all' | 'clothing' | 'other'
   const [publishingItem, setPublishingItem] = useState(null);
-  const [publishForm, setPublishForm] = useState({ price: '', title: '' });
+  const [publishForm, setPublishForm] = useState({ price: '', title: '', compareAtPrice: '' });
   const [publishLoading, setPublishLoading] = useState(false);
   const [unlistingItem, setUnlistingItem] = useState(null);
   const [priceSuggestion, setPriceSuggestion] = useState(null);   // { suggested_price, price_range, rationale, floor_price }
@@ -1622,13 +1622,14 @@ function App() {
     const preFillPrice = item.retail_price != null ? String(item.retail_price)
                        : item.price != null        ? String(item.price)
                        : '';
-    setPublishForm({ price: preFillPrice, title: item.item_description });
+    const preFillCompareAt = item.compare_at_price != null ? String(item.compare_at_price) : '';
+    setPublishForm({ price: preFillPrice, title: item.item_description, compareAtPrice: preFillCompareAt });
     setPriceSuggestion(null);
   };
 
   const cancelPublish = () => {
     setPublishingItem(null);
-    setPublishForm({ price: '', title: '' });
+    setPublishForm({ price: '', title: '', compareAtPrice: '' });
     setPriceSuggestion(null);
   };
 
@@ -1663,6 +1664,7 @@ function App() {
           itemId: publishingItem,
           price: parseFloat(publishForm.price),
           retail_price: retailPrice,
+          compare_at_price: publishForm.compareAtPrice !== '' ? parseFloat(publishForm.compareAtPrice) : undefined,
           title: publishForm.title.trim() || undefined,
         },
       });
@@ -3891,6 +3893,15 @@ function App() {
                                     {priceSuggestion?.error && priceSuggestion.forItem === item.id && (
                                       <p className="cr-price-suggestion-error">Could not get suggestion: {priceSuggestion.error}</p>
                                     )}
+                                  </div>
+                                  <div className="cr-field" style={{marginTop:'12px'}}>
+                                    <label>Original Retail Price <span style={{fontWeight:'normal',color:'#6b7280',fontSize:'13px'}}>(optional — shows as struck-through on store)</span></label>
+                                    <div className="cr-price-input">
+                                      <span className="cr-price-prefix">$</span>
+                                      <input type="number" step="0.01" min="0" value={publishForm.compareAtPrice}
+                                        onChange={e => setPublishForm(p => ({ ...p, compareAtPrice: e.target.value }))}
+                                        placeholder="e.g. 89.99" />
+                                    </div>
                                   </div>
                                 </div>
                                 <div className="cr-detail-actions">
