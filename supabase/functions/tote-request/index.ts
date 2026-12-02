@@ -537,7 +537,7 @@ serve(async (req) => {
       const { data: openRequests } = await supabase
         .from("tote_requests")
         .select("assigned_to, requested_at")
-        .in("status", ["pending", "in_progress"])
+        .in("status", ["pending", "scheduled", "tote_out"])
         .in("assigned_to", allAmbs.map(a => a.id));
 
       const loadMap: Record<string, number> = {};
