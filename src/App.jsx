@@ -751,8 +751,11 @@ function App() {
         .eq('id', itemId);
       if (error) throw error;
       setPayouts(prev => prev.map(p => p.id === itemId ? { ...p, ...updates } : p));
-      // TODO: Email 6 — notify consignor when payout is marked paid
-      // notify-payout-sent edge function not yet implemented
+      // Email 6: notify consignor when payout is marked paid
+      if (updates.payout_paid === true) {
+        supabase.functions.invoke('notify-payout-sent', { body: { itemId } })
+          .catch(err => console.error('Payout notification email failed:', err));
+      }
     } catch (err) { console.error('Save payout error:', err); }
     finally { setSavingPayout(null); }
   };
