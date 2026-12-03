@@ -370,6 +370,8 @@ function App() {
   const [unlistingItem, setUnlistingItem] = useState(null);
   const [priceSuggestion, setPriceSuggestion] = useState(null);   // { suggested_price, price_range, rationale, floor_price }
   const [priceLoading, setPriceLoading] = useState(false);
+  const [retailLookup, setRetailLookup] = useState(null);  // { loading, forItem, productName, results, error }
+  const [compareAtSaving, setCompareAtSaving] = useState(null); // itemId currently being saved
 
   /* ── tote nudge emails ── */
   const [nudgeSending, setNudgeSending] = useState(false);
@@ -1631,6 +1633,41 @@ function App() {
     setPublishingItem(null);
     setPublishForm({ price: '', title: '', compareAtPrice: '' });
     setPriceSuggestion(null);
+  };
+
+  const lookupRetailPrice = async (itemId) => {
+    if (!supabase || !itemId) return;
+    setRetailLookup({ loading: true, forItem: itemId, productName: null, results: [], error: null });
+    try {
+      const { data, error } = await supabase.functions.invoke('lookup-retail-price', { body: { itemId } });
+      if (error) throw error;
+      if (data?.error) throw new Error(data.error);
+      setRetailLookup({ loading: false, forItem: itemId, productName: data.product_name, results: data.results || [], error: null });
+    } catch (err) {
+      console.error('Retail lookup error:', err);
+      setRetailLookup({ loading: false, forItem: itemId, productName: null, results: [], error: err.message });
+    }
+  };
+
+  const saveCompareAtPrice = async (itemId, price) => {
+    if (!supabase || !itemId) return;
+    setCompareAtSaving(itemId);
+    try {
+      const { data, error } = await supabase.functions.invoke('update-compare-price', {
+        body: { itemId, compareAtPrice: price },
+      });
+      if (error) throw error;
+      if (data?.error) throw new Error(data.error);
+      // Update local items state
+      setItems(prev => prev.map(i => i.id === itemId ? { ...i, compare_at_price: price } : i));
+      setRetailLookup(null);
+      alert(`Original retail price set to $${price.toFixed(2)} — visible on Shopify immediately.`);
+    } catch (err) {
+      console.error('Save compare-at error:', err);
+      alert('Could not save: ' + err.message);
+    } finally {
+      setCompareAtSaving(null);
+    }
   };
 
   const suggestPrice = async (itemId) => {
@@ -3896,12 +3933,51 @@ function App() {
                                   </div>
                                   <div className="cr-field" style={{marginTop:'12px'}}>
                                     <label>Original Retail Price <span style={{fontWeight:'normal',color:'#6b7280',fontSize:'13px'}}>(optional — shows as struck-through on store)</span></label>
-                                    <div className="cr-price-input">
-                                      <span className="cr-price-prefix">$</span>
-                                      <input type="number" step="0.01" min="0" value={publishForm.compareAtPrice}
-                                        onChange={e => setPublishForm(p => ({ ...p, compareAtPrice: e.target.value }))}
-                                        placeholder="e.g. 89.99" />
+                                    <div style={{display:'flex',gap:'8px',alignItems:'center'}}>
+                                      <div className="cr-price-input" style={{flex:1}}>
+                                        <span className="cr-price-prefix">$</span>
+                                        <input type="number" step="0.01" min="0" value={publishForm.compareAtPrice}
+                                          onChange={e => setPublishForm(p => ({ ...p, compareAtPrice: e.target.value }))}
+                                          placeholder="e.g. 89.99" />
+                                      </div>
+                                      <button type="button" className="cr-act cr-suggest-btn"
+                                        onClick={() => lookupRetailPrice(item.id)}
+                                        disabled={retailLookup?.loading && retailLookup?.forItem === item.id}>
+                                        {retailLookup?.loading && retailLookup?.forItem === item.id
+                                          ? <><span className="cr-spinner sm"></span> Looking up…</>
+                                          : <>🔍 Look Up</>}
+                                      </button>
                                     </div>
+                                    {retailLookup && retailLookup.forItem === item.id && !retailLookup.loading && (
+                                      <div className="cr-price-suggestion" style={{marginTop:'8px'}}>
+                                        {retailLookup.error ? (
+                                          <p style={{color:'#dc2626',fontSize:'13px',margin:0}}>{retailLookup.error}</p>
+                                        ) : (
+                                          <>
+                                            <div className="cr-price-suggestion-header">
+                                              <span className="cr-price-suggestion-badge">🔍 Identified as: {retailLookup.productName}</span>
+                                            </div>
+                                            {retailLookup.results.length === 0 ? (
+                                              <p style={{fontSize:'13px',color:'#6b7280',margin:'4px 0 0'}}>No retail prices found — enter manually above.</p>
+                                            ) : (
+                                              <div style={{display:'flex',flexDirection:'column',gap:'6px',marginTop:'8px'}}>
+                                                {retailLookup.results.map((r, i) => (
+                                                  <div key={i} style={{display:'flex',alignItems:'center',gap:'8px',background:'#f9fafb',borderRadius:'6px',padding:'8px 10px'}}>
+                                                    <span style={{fontWeight:600,color:'#16a34a',minWidth:'56px'}}>${r.price.toFixed(2)}</span>
+                                                    <span style={{fontSize:'12px',color:'#6b7280',flex:1,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{r.retailer}</span>
+                                                    <a href={r.url} target="_blank" rel="noreferrer" style={{fontSize:'12px',color:'#2563eb',flexShrink:0}}>View ↗</a>
+                                                    <button type="button" className="cr-act edit" style={{fontSize:'12px',padding:'2px 10px',flexShrink:0}}
+                                                      onClick={() => setPublishForm(p => ({ ...p, compareAtPrice: r.price.toFixed(2) }))}>
+                                                      Use
+                                                    </button>
+                                                  </div>
+                                                ))}
+                                              </div>
+                                            )}
+                                          </>
+                                        )}
+                                      </div>
+                                    )}
                                   </div>
                                 </div>
                                 <div className="cr-detail-actions">
@@ -3921,6 +3997,83 @@ function App() {
                                 </svg>
                                 Listed on Shopify &middot; ${parseFloat(item.price).toFixed(2)}
                                 {item.shopify_product_id && <span className="cr-shopify-id"> &middot; Product #{item.shopify_product_id}</span>}
+                              </div>
+                            )}
+
+                            {/* Original retail price panel (for listed items) */}
+                            {item.status === 'listed' && item.shopify_product_id && publishingItem !== item.id && (
+                              <div style={{marginTop:'10px',padding:'12px',background:'#f8fafc',borderRadius:'8px',border:'1px solid #e2e8f0'}}>
+                                <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:'8px',flexWrap:'wrap'}}>
+                                  <span style={{fontSize:'13px',color:'#374151',fontWeight:500}}>
+                                    Original Retail Price:&nbsp;
+                                    {item.compare_at_price
+                                      ? <span style={{color:'#16a34a',fontWeight:700}}>${parseFloat(item.compare_at_price).toFixed(2)}</span>
+                                      : <span style={{color:'#9ca3af'}}>Not set</span>}
+                                  </span>
+                                  <button type="button" className="cr-act edit" style={{fontSize:'12px',padding:'3px 12px'}}
+                                    onClick={() => {
+                                      setRetailLookup(prev =>
+                                        prev?.forItem === item.id && !prev?.loading ? null
+                                        : { loading: false, forItem: item.id, productName: null, results: [], error: null }
+                                      );
+                                    }}>
+                                    {item.compare_at_price ? 'Update Retail Price' : 'Set Retail Price'}
+                                  </button>
+                                </div>
+
+                                {retailLookup?.forItem === item.id && !publishingItem && (
+                                  <div style={{marginTop:'10px'}}>
+                                    <div style={{display:'flex',gap:'8px',alignItems:'center'}}>
+                                      <div className="cr-price-input" style={{flex:1}}>
+                                        <span className="cr-price-prefix">$</span>
+                                        <input type="number" step="0.01" min="0"
+                                          id={`cap-${item.id}`}
+                                          defaultValue={item.compare_at_price || ''}
+                                          placeholder="e.g. 89.99" />
+                                      </div>
+                                      <button type="button" className="cr-act cr-suggest-btn"
+                                        onClick={() => lookupRetailPrice(item.id)}
+                                        disabled={retailLookup?.loading}>
+                                        {retailLookup?.loading
+                                          ? <><span className="cr-spinner sm"></span> Looking up…</>
+                                          : <>🔍 Look Up</>}
+                                      </button>
+                                      <button type="button" className="cr-act publish"
+                                        style={{fontSize:'13px',padding:'4px 14px'}}
+                                        disabled={compareAtSaving === item.id}
+                                        onClick={() => {
+                                          const val = parseFloat(document.getElementById(`cap-${item.id}`)?.value);
+                                          if (!val || val <= 0) { alert('Enter a valid price'); return; }
+                                          saveCompareAtPrice(item.id, val);
+                                        }}>
+                                        {compareAtSaving === item.id ? 'Saving…' : 'Save'}
+                                      </button>
+                                    </div>
+
+                                    {!retailLookup.loading && retailLookup.results.length > 0 && (
+                                      <div style={{marginTop:'8px',display:'flex',flexDirection:'column',gap:'5px'}}>
+                                        <span style={{fontSize:'12px',color:'#6b7280'}}>Identified as: <strong>{retailLookup.productName}</strong> — click a price to use it:</span>
+                                        {retailLookup.results.map((r, i) => (
+                                          <div key={i} style={{display:'flex',alignItems:'center',gap:'8px',background:'#fff',borderRadius:'6px',padding:'7px 10px',border:'1px solid #e5e7eb'}}>
+                                            <span style={{fontWeight:700,color:'#16a34a',minWidth:'56px'}}>${r.price.toFixed(2)}</span>
+                                            <span style={{fontSize:'12px',color:'#6b7280',flex:1,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{r.retailer}</span>
+                                            <a href={r.url} target="_blank" rel="noreferrer" style={{fontSize:'12px',color:'#2563eb',flexShrink:0}}>View ↗</a>
+                                            <button type="button" className="cr-act edit" style={{fontSize:'12px',padding:'2px 10px',flexShrink:0}}
+                                              onClick={() => {
+                                                const inp = document.getElementById(`cap-${item.id}`);
+                                                if (inp) inp.value = r.price.toFixed(2);
+                                              }}>
+                                              Use
+                                            </button>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                    {!retailLookup.loading && retailLookup.error && (
+                                      <p style={{color:'#dc2626',fontSize:'13px',margin:'6px 0 0'}}>{retailLookup.error}</p>
+                                    )}
+                                  </div>
+                                )}
                               </div>
                             )}
 
