@@ -61,8 +61,16 @@ Single-file React SPA. All tabs and logic live here. Key state and sections:
 
 ### Authentication
 - Supabase email/password auth
-- Staff role check on sign-in via `user.user_metadata.role`
+- Staff role check on sign-in reads `user.app_metadata.role` first, then falls back to `user.user_metadata.role`, then defaults to `'ambassador'`
+- **Set the role in `raw_app_meta_data`** (only the service role can change it). `raw_user_meta_data` can be overwritten at sign-in, which previously stripped the admin role and made the admin see the ambassador dashboard. For admins, set both:
+  ```sql
+  UPDATE auth.users
+  SET raw_app_meta_data  = raw_app_meta_data  || '{"role":"admin"}'::jsonb,
+      raw_user_meta_data = raw_user_meta_data || '{"role":"admin"}'::jsonb
+  WHERE email = 'admin@example.com';
+  ```
 - Admin role required for user management features
+- `pg_dump`/`pg_restore` does not copy `auth.users`; after cloning to a new project, create the admin user again in Authentication and set the role as above
 
 ### Tabs
 | Tab | Purpose |
@@ -201,10 +209,11 @@ supabase functions deploy <function-name> --no-verify-jwt --project-ref vkfzeojk
 
 ### Deploy all functions
 ```bash
-for fn in analyze-item donor-waiver email-notifications manage-users shopify-publish shopify-webhook submit-agreement suggest-price tote-request; do
+for fn in analyze-item donor-waiver email-notifications lookup-retail-price manage-users monthly-payout-recap notify-payout-sent portal-auth request-payout shopify-publish shopify-webhook submit-agreement suggest-price tote-pickup-reminder tote-request update-compare-price; do
   supabase functions deploy $fn --no-verify-jwt --project-ref vkfzeojkxfuehgtwysrn
 done
 ```
+The repo's `supabase/functions/` folder is the source of truth for what should be deployed. To find drift, compare it with `supabase functions list --project-ref vkfzeojkxfuehgtwysrn`.
 
 ### Function reference
 
@@ -218,16 +227,29 @@ done
 | `shopify-webhook` | Shopify HMAC | orders/paid → mark sold; orders/cancelled → revert to listed; products/delete → unlist |
 | `submit-agreement` | None (public) | Accept participation agreement PDF, store in `agreements` bucket, link to donor |
 | `suggest-price` | Staff JWT | Claude Haiku price suggestion with condition-based floor enforcement |
-| `tote-request` | None (public) | Accept tote pickup request, assign to least-loaded ambassador, send 3 emails |
+| `tote-request` | None (public) | Multi-action handler for the tote workflow. No `action` = new tote request (assign ambassador, send emails). Actions: `send_delivery_reminder`, `send_pickup_schedule`, `send_pickup_confirmation`, `send_pickup_reminders` (pg_cron), `send_followup_nudges`, `send_dropoff_nudges` (pg_cron) |
+| `tote-pickup-reminder` | None (cron) | Day-of pickup reminder for `tote_out` requests; guarded by `pickup_reminder_sent` |
+| `lookup-retail-price` | None in code | Claude + Brave Search lookup of the original retail price for an item |
+| `update-compare-price` | None in code | Sets Shopify `compare_at_price` on a listed item's variant and saves `donation_items.compare_at_price`. Gets its token through the OAuth exchange, same as `shopify-publish` |
+| `monthly-payout-recap` | None (cron) | Monthly email to each active ambassador listing unpaid commissions; idempotent per month via `ambassador_profiles.last_recap_sent_at` |
+| `notify-payout-sent` | None in code | Called by the admin app when a consignor payout is marked paid; emails the consignor |
+| `portal-auth` | None (public) | Consignor portal magic-link sign-in: creates a token in `portal_sessions` and emails the link |
+| `request-payout` | None (public) | Consignor payout request from the portal; verifies the email, throttles to one per 24 hours, emails admin and the donor |
+
+Functions marked "None in code" are deployed with `--no-verify-jwt` and do not check who is calling. Anyone who can reach the URL can invoke them.
 
 ### Required Supabase Secrets
 Set in Supabase dashboard → Project Settings → Edge Functions → Secrets:
 
 | Secret | Used by | Notes |
 |--------|---------|-------|
-| `ANTHROPIC_API_KEY` | analyze-item, suggest-price | Claude Haiku calls |
-| `SHOPIFY_ACCESS_TOKEN` | shopify-publish | Admin API token |
-| `SHOPIFY_STORE_DOMAIN` | shopify-publish | e.g. `yourstore.myshopify.com` |
+| `ANTHROPIC_API_KEY` | analyze-item, suggest-price, lookup-retail-price | Claude calls |
+| `SHOPIFY_CLIENT_ID` | shopify-publish, update-compare-price | OAuth client credentials. Token is exchanged at runtime via `/admin/oauth/access_token` |
+| `SHOPIFY_CLIENT_SECRET` | shopify-publish, update-compare-price | OAuth client credentials (see above) |
+| `SHOPIFY_ADMIN_API_TOKEN` | shopify-publish, update-compare-price | Optional static token. If set it is used instead of the OAuth exchange. **Not** `SHOPIFY_ACCESS_TOKEN`: neither function reads it, and it isn't set in production |
+| `SHOPIFY_STORE_DOMAIN` | shopify-publish, update-compare-price | e.g. `yourstore.myshopify.com` |
+| `BRAVE_SEARCH_API_KEY` | lookup-retail-price | Brave Search API |
+| `PORTAL_URL` | portal-auth | Base URL for consignor portal sign-in links |
 | `SHOPIFY_WEBHOOK_SECRET` | shopify-webhook | HMAC verification — fail-closed if missing |
 | `RESEND_API_KEY` | email-notifications, submit-agreement, tote-request | Email delivery |
 | `NOTIFY_SECRET` | email-notifications | Optional — if set, callers must send `x-notify-secret` header |
@@ -239,11 +261,12 @@ Set in Supabase dashboard → Project Settings → Edge Functions → Secrets:
 
 ### shopify-publish details
 - Creates Shopify product with title, price, image, and campus tag (e.g. `campus:wake-forest`)
-- Campus tag is derived from the item's `campus_id` → `campuses.campus_tag`
+- Campus tag is derived from the item's `campus_id` → `campuses.campus_tag`. If `campus_id` is null it falls back to the only active campus; with 0 or 2+ active campuses and no `campus_id` it publishes without a campus tag and logs a warning
+- Only products published after this was added carry the tag; earlier listings must be tagged in Shopify admin (bulk edit) to appear in campus collections
 - Fetches all publications via `GET /publications.json` and posts to every one
 - 422 response = already published = not an error (idempotent)
 - Saves `shopify_product_id`, `shopify_variant_id`, `retail_price`, sets `status = 'listed'`
-- Body: `{ itemId, price, retail_price?, title? }`
+- Body: `{ itemId, price, retail_price?, compare_at_price?, title? }`
 - **Shopify Collections** should be set up per campus using the condition "product tag equals campus:wake-forest" (or campus:elon, etc.) to auto-group items by campus for buyers
 
 ### shopify-webhook details
@@ -285,6 +308,9 @@ ALTER TABLE donation_items ADD COLUMN IF NOT EXISTS venmo_handle TEXT;
 -- Stage 2
 ALTER TABLE donation_items ADD COLUMN IF NOT EXISTS retail_price NUMERIC;
 
+-- Retail price lookup ("original retail price" shown as Shopify compare-at price)
+ALTER TABLE donation_items ADD COLUMN IF NOT EXISTS compare_at_price NUMERIC;
+
 -- Multi-campus (applied to production 2026-11-21)
 CREATE TABLE IF NOT EXISTS campuses (
   id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -299,7 +325,37 @@ INSERT INTO campuses (name, city, campus_tag) VALUES
 ALTER TABLE donation_items ADD COLUMN IF NOT EXISTS campus_id UUID REFERENCES campuses(id);
 UPDATE donation_items SET campus_id = (SELECT id FROM campuses WHERE campus_tag = 'campus:wake-forest')
   WHERE campus_id IS NULL;
+
+-- RLS: the frontend reads campuses with the anon key, so RLS (if enabled) needs a read policy.
+-- Without it the campus dropdown never appears (the query returns zero rows).
+CREATE POLICY "Public can read active campuses" ON campuses FOR SELECT USING (active = true);
+
+-- RLS: admins manage campuses from the app (Users tab → Campuses panel).
+-- Checks the role in app_metadata (write-protected), so the admin user must have it set.
+CREATE POLICY "Admins can read all campuses" ON campuses FOR SELECT TO authenticated
+  USING ((auth.jwt() -> 'app_metadata' ->> 'role') = 'admin');
+CREATE POLICY "Admins can add campuses" ON campuses FOR INSERT TO authenticated
+  WITH CHECK ((auth.jwt() -> 'app_metadata' ->> 'role') = 'admin');
+CREATE POLICY "Admins can update campuses" ON campuses FOR UPDATE TO authenticated
+  USING ((auth.jwt() -> 'app_metadata' ->> 'role') = 'admin')
+  WITH CHECK ((auth.jwt() -> 'app_metadata' ->> 'role') = 'admin');
 ```
+
+Adding a campus: Users tab → Campuses → Add Campus (admin only). The tag is fixed at creation because published products carry it. After adding, create the Shopify smart collection for the new tag.
+
+### Tote follow-up columns and cron jobs
+`tote_requests` follow-up tracking columns used by `tote-request`: `tote_delivered_at`, `followup_count`, `dropoff_followup_count`, `last_followup_at`, `reminder_2hr_sent`, `pickup_reminder_sent`. **`sql/migration_tote_drip.sql` is out of date:** it creates `followup_count` and `last_followup_at` but not `dropoff_followup_count`, and its cron job names and action names differ from what runs in production. A missing `last_followup_at` made the drop-off nudge update fail silently, so the counter never incremented and requesters got the same email every day. When adding a column the code writes to, confirm it exists in production.
+
+Cron jobs in production (pg_cron; list with `SELECT jobid, jobname, schedule, command FROM cron.job;`):
+
+| Job | Schedule (UTC) | Calls |
+|-----|----------------|-------|
+| `daily-tote-pickup-reminder` | `0 11 * * *` | `tote-pickup-reminder` |
+| `monthly-payout-recap` | `0 9 1 * *` | `monthly-payout-recap` |
+| `pickup-reminders` | `*/15 * * * *` | `tote-request` with `{"action":"send_pickup_reminder"}` |
+| `daily-dropoff-nudges` | `0 11 * * *` | `tote-request` with `{"action":"send_dropoff_nudges"}` |
+
+The `pickup-reminders` job sends `send_pickup_reminder` (singular), but `tote-request` only handles `send_pickup_reminders` (plural). Check the deployed function and the cron command agree.
 
 ### Other tables (not in migration files)
 - `participation_agreements` — created separately; stores donor agreement submissions
@@ -328,7 +384,8 @@ A parallel dev environment exists for building and testing new features without 
 
 | Component | Production | Development |
 |-----------|-----------|-------------|
-| Supabase project | `vkfzeojkxfuehgtwysrn` | `<dev-ref>` (TBD — set when created) |
+| Supabase project | `vkfzeojkxfuehgtwysrn` | `ndzouisliwaghlletngh` |
+| App URL | https://92mauwn4py.us-east-1.awsapprunner.com | https://pwtuhvghrz.us-east-1.awsapprunner.com |
 | App Runner service | `campus-reclaimed` | `campus-reclaimed-dev` |
 | ECR image tag | `:latest` | `:dev` |
 | Deploy script | `aws-deploy.sh` | `aws-deploy-dev.sh` |
@@ -353,13 +410,14 @@ rm -rf dist && ./aws-deploy-dev.sh
 ### Shopify dev store
 - Free via Shopify Partners account
 - Dev `shopify-publish` and `shopify-webhook` secrets point to this store
-- Shopify webhooks configured to post to: `https://<dev-ref>.supabase.co/functions/v1/shopify-webhook`
+- Shopify webhooks configured to post to: `https://ndzouisliwaghlletngh.supabase.co/functions/v1/shopify-webhook`
+- Create one smart collection per campus (condition: product tag equals `campus:wake-forest` / `campus:elon`) so the campus tags group products
 - Completely isolated from production Shopify store
 
 ### Deploy all functions to dev
 ```bash
-for fn in analyze-item donor-waiver email-notifications manage-users shopify-publish shopify-webhook submit-agreement suggest-price tote-request; do
-  supabase functions deploy $fn --no-verify-jwt --project-ref <dev-ref>
+for fn in analyze-item donor-waiver email-notifications lookup-retail-price manage-users monthly-payout-recap notify-payout-sent portal-auth request-payout shopify-publish shopify-webhook submit-agreement suggest-price tote-pickup-reminder tote-request update-compare-price; do
+  supabase functions deploy $fn --no-verify-jwt --project-ref ndzouisliwaghlletngh
 done
 ```
 

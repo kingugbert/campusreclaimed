@@ -285,6 +285,130 @@ function ReferenceTemplatesPanel({ supabase }) {
 }
 
 /* ================================================================== */
+// Suggest a Shopify campus tag from a campus name: "Wake Forest University" -> "campus:wake-forest"
+const suggestCampusTag = (name) => {
+  const slug = (name || '').toLowerCase()
+    .replace(/\b(the|university|college|of)\b/g, ' ')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug ? `campus:${slug}` : '';
+};
+const CAMPUS_TAG_RE = /^campus:[a-z0-9]+(-[a-z0-9]+)*$/;
+
+/* ================================================================== */
+// Admin panel: list campuses, add a new one, activate / deactivate.
+// Writes go through RLS: requires the admin policies on `campuses` (see CLAUDE.md).
+function CampusesPanel({ supabase, onChanged }) {
+  const [list, setList]       = React.useState([]);
+  const [loading, setLoading] = React.useState(true);
+  const [form, setForm]       = React.useState({ name: '', city: '', tag: '' });
+  const [saving, setSaving]   = React.useState(false);
+  const [msg, setMsg]         = React.useState(null); // { type: 'success' | 'error', text }
+
+  const load = React.useCallback(async () => {
+    if (!supabase) return;
+    setLoading(true);
+    const { data, error } = await supabase.from('campuses')
+      .select('id, name, city, campus_tag, active').order('name');
+    if (error) setMsg({ type: 'error', text: `Could not load campuses: ${error.message}` });
+    else setList(data || []);
+    setLoading(false);
+  }, [supabase]);
+
+  React.useEffect(() => { load(); }, [load]);
+
+  const effectiveTag = (form.tag.trim() || suggestCampusTag(form.name)).toLowerCase();
+
+  const addCampus = async () => {
+    const name = form.name.trim();
+    const city = form.city.trim();
+    if (!name || !city) { setMsg({ type: 'error', text: 'Campus name and city are required.' }); return; }
+    if (!CAMPUS_TAG_RE.test(effectiveTag)) {
+      setMsg({ type: 'error', text: 'Tag must look like campus:elon (lowercase letters, numbers and hyphens after "campus:").' });
+      return;
+    }
+    setSaving(true);
+    setMsg(null);
+    const { error } = await supabase.from('campuses').insert([{ name, city, campus_tag: effectiveTag }]);
+    setSaving(false);
+    if (error) {
+      let text = `Could not add campus: ${error.message}`;
+      if (error.code === '23505') text = `A campus with the tag ${effectiveTag} already exists.`;
+      else if (/row-level security/i.test(error.message)) text = 'Not allowed: your account needs the admin role in app_metadata to add campuses.';
+      setMsg({ type: 'error', text });
+      return;
+    }
+    setForm({ name: '', city: '', tag: '' });
+    setMsg({ type: 'success', text: `Added ${name}. Next: create a Shopify collection for tag ${effectiveTag} (product tag equals ${effectiveTag}).` });
+    await load();
+    onChanged && onChanged();
+  };
+
+  const toggleActive = async (c) => {
+    if (c.active && !window.confirm(`Deactivate ${c.name}? It will no longer appear in the Add Item dropdown. Existing items keep their campus.`)) return;
+    const { error } = await supabase.from('campuses').update({ active: !c.active }).eq('id', c.id);
+    if (error) { setMsg({ type: 'error', text: `Could not update ${c.name}: ${error.message}` }); return; }
+    setMsg(null);
+    await load();
+    onChanged && onChanged();
+  };
+
+  return (
+    <div style={{ marginTop: '1.5rem' }}>
+      <h2 className="cr-section-title">Campuses</h2>
+      <p className="cr-section-desc">Each campus gets a Shopify tag (e.g. campus:elon) added to products at publish time. The tag cannot be changed after creation, because products already published carry it.</p>
+
+      <div className="cr-users-create-card">
+        <h3 className="cr-users-create-title">Add New Campus</h3>
+        {msg && <div className={`cr-toast ${msg.type}`}>{msg.text}</div>}
+        <div className="cr-field-grid">
+          <div className="cr-field">
+            <label>Campus Name <span className="cr-req">*</span></label>
+            <input type="text" placeholder="Elon University" value={form.name}
+              onChange={e => setForm(p => ({ ...p, name: e.target.value }))} />
+          </div>
+          <div className="cr-field">
+            <label>City <span className="cr-req">*</span></label>
+            <input type="text" placeholder="Elon" value={form.city}
+              onChange={e => setForm(p => ({ ...p, city: e.target.value }))} />
+          </div>
+          <div className="cr-field">
+            <label>Shopify Tag</label>
+            <input type="text" placeholder={suggestCampusTag(form.name) || 'campus:elon'} value={form.tag}
+              onChange={e => setForm(p => ({ ...p, tag: e.target.value }))} />
+            <span className="cr-hint" style={{ fontSize: '.75rem' }}>Leave blank to use {effectiveTag || 'the suggested tag'}</span>
+          </div>
+          <div className="cr-field" style={{ justifyContent: 'flex-end' }}>
+            <button className="cr-btn-primary" onClick={addCampus} disabled={saving}>
+              {saving ? <><span className="cr-spinner"></span> Adding…</> : 'Add Campus'}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="cr-users-list" style={{ marginTop: '1rem' }}>
+        <div className="cr-users-list-header">
+          <h3>Existing Campuses</h3>
+          <span className="cr-hint" style={{ fontSize: '.8rem' }}>{list.length} total</span>
+        </div>
+        {loading ? <p style={{ fontSize: '0.85rem', color: '#6b7280', padding: '0.5rem 1rem' }}>Loading…</p> : list.length === 0 ? (
+          <p style={{ fontSize: '0.85rem', color: '#9ca3af', fontStyle: 'italic', padding: '0.5rem 1rem' }}>No campuses yet.</p>
+        ) : list.map(c => (
+          <div key={c.id} style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', padding: '0.6rem 1rem', borderTop: '1px solid #f3f4f6', opacity: c.active ? 1 : 0.6 }}>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontWeight: 600 }}>{c.name} <span style={{ fontWeight: 400, color: '#6b7280' }}>· {c.city}</span></div>
+              <div style={{ fontSize: '0.78rem', color: '#6b7280', fontFamily: 'monospace' }}>{c.campus_tag}</div>
+            </div>
+            <span style={{ fontSize: '0.78rem', color: c.active ? '#15803d' : '#9ca3af' }}>{c.active ? 'Active' : 'Inactive'}</span>
+            <button className="cr-act edit" onClick={() => toggleActive(c)}>{c.active ? 'Deactivate' : 'Activate'}</button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ================================================================== */
 function App() {
   /* ── auth ── */
   const [session, setSession] = useState(null);
@@ -442,6 +566,8 @@ function App() {
   const [itemTemplates, setItemTemplates]               = useState([]); // templates matching current subcategory
   const [saveAsTemplate, setSaveAsTemplate]             = useState(false); // checkbox on save form
   const [campuses, setCampuses]                         = useState([]); // active campuses for campus selector
+  const [allCampuses, setAllCampuses]                   = useState([]); // every readable campus (admins also see inactive) — filter + card names
+  const [campusFilter, setCampusFilter]                 = useState('all'); // 'all' | campus id | 'none'
 
   /* ════════════════════════════════════════════════
      DONOR SEARCH (for donation form)
@@ -543,12 +669,17 @@ function App() {
 
   useEffect(() => { if (tab === 'inventory') fetchItems(); }, [tab, fetchItems]);
 
-  // Load campuses once on mount for the Add Item campus selector
-  useEffect(() => {
+  // Load campuses for the Add Item selector, the inventory campus filter and item cards.
+  // Reload after sign-in: RLS lets admins read inactive campuses too; everyone else gets active only.
+  const fetchCampuses = useCallback(async () => {
     if (!supabase) return;
-    supabase.from('campuses').select('id, name').eq('active', true).order('name')
-      .then(({ data }) => { if (data) setCampuses(data); });
+    const { data } = await supabase.from('campuses').select('id, name, active').order('name');
+    if (data) {
+      setAllCampuses(data);
+      setCampuses(data.filter(c => c.active));
+    }
   }, [supabase]);
+  useEffect(() => { fetchCampuses(); }, [fetchCampuses, session]);
 
   /* ── derived: filtered + sorted inventory view (client-side, no refetch per keystroke) ── */
   const items = useMemo(() => {
@@ -556,6 +687,12 @@ function App() {
 
     if (statusFilter !== 'all') {
       filtered = filtered.filter(item => (item.status || 'in_storage') === statusFilter);
+    }
+
+    if (campusFilter !== 'all') {
+      filtered = filtered.filter(item =>
+        campusFilter === 'none' ? !item.campus_id : item.campus_id === campusFilter
+      );
     }
 
     if (categoryFilter !== 'all') {
@@ -597,7 +734,7 @@ function App() {
       });
     }
     return sorted;
-  }, [rawItems, searchQuery, statusFilter, categoryFilter, sortField, sortDir]);
+  }, [rawItems, searchQuery, statusFilter, categoryFilter, campusFilter, sortField, sortDir]);
 
   const stats = useMemo(() => {
     const now = new Date();
@@ -1469,6 +1606,15 @@ function App() {
 
         if (existingDonors && existingDonors.length > 0) {
           donorId = existingDonors[0].id;
+          // Matched an existing donor: keep their record current with the
+          // address/phone just entered, instead of silently discarding them.
+          const contactUpdates = {};
+          if (donorForm.address.trim()) contactUpdates.address = donorForm.address.trim();
+          if (trimPhone) contactUpdates.phone_number = trimPhone;
+          if (Object.keys(contactUpdates).length > 0) {
+            const { error: contactErr } = await supabase.from('donors').update(contactUpdates).eq('id', donorId);
+            if (contactErr) console.warn('Could not update donor contact info:', contactErr.message);
+          }
         } else {
           const { data: newDonor, error: donorError } = await supabase
             .from('donors')
@@ -3414,6 +3560,23 @@ function App() {
             ))}
           </div>
 
+          {allCampuses.length > 1 && (
+            <div className="cr-category-filter">
+              <span className="cr-cat-filter-label">Campus:</span>
+              {[
+                ['all', 'All Campuses'],
+                ...allCampuses.map(c => [c.id, c.name]),
+                ...(rawItems.some(i => !i.campus_id) ? [['none', 'No campus']] : []),
+              ].map(([key, label]) => (
+                <button key={key}
+                  className={`cr-cat-filter-btn ${campusFilter === key ? 'on' : ''}`}
+                  onClick={() => setCampusFilter(key)}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
           {listLoading ? (
             <div className="cr-loading"><span className="cr-spinner lg"></span><p>Loading inventory…</p></div>
           ) : items.length === 0 ? (
@@ -3829,6 +3992,11 @@ function App() {
                               <div><span className="cr-detail-label">Phone</span><span>{donor?.phone_number}</span></div>
                               {donor?.donor_email && <div><span className="cr-detail-label">Email</span><span>{donor?.donor_email}</span></div>}
                               <div><span className="cr-detail-label">Date Accepted</span><span>{formatDate(dateAcc)}</span></div>
+                              {allCampuses.length > 1 && (
+                                <div><span className="cr-detail-label">Campus</span>
+                                  <span>{allCampuses.find(c => c.id === item.campus_id)?.name || '—'}</span>
+                                </div>
+                              )}
                               <div><span className="cr-detail-label">Agreement</span>
                                 <span className={`cr-agr-inline ${item.agreement_type || 'none'}`}>
                                   {item.agreement_type === 'consignment' ? '🔄 Consignment' : item.agreement_type === 'donation' ? '🎁 Donation' : '—'}
@@ -4991,6 +5159,8 @@ function App() {
             </div>
             <AmbassadorCommissions tab={tab} supabase={supabase} />
           </div>
+
+          <CampusesPanel supabase={supabase} onChanged={fetchCampuses} />
 
           <ReferenceTemplatesPanel supabase={supabase} />
         </main>
