@@ -47,7 +47,8 @@ campusreclaimed/
 ├── migration-merge-duplicate-donors.sql
 ├── Dockerfile                   # Multi-stage: Node build → nginx serve
 ├── nginx.conf                   # SPA routing + health endpoint on :8080
-├── aws-deploy.sh                # Build → ECR push → App Runner update
+├── aws-deploy.sh                # Build → ECR push → App Runner update (production)
+├── aws-deploy-dev.sh            # Build → ECR push → App Runner update (dev, :dev tag)
 ├── vite.config.js               # Vite + React plugin (minimal)
 └── package.json                 # React 18, Supabase JS, jspdf, imgly bg-removal
 ```
@@ -87,25 +88,55 @@ donation_items
   ├── payout_paid, payout_paid_date
   ├── payout_override    -- manual override amount
   ├── category, metadata (JSONB), item_image_url
-  └── notification_sent
+  ├── notification_sent
+  ├── sku                -- assigned at ambassador intake (Stage 3+); may be null for older items
+  ├── tote_id            -- links item to the tote it arrived in
+  ├── uploaded_by        -- auth.users.id of ambassador who logged the item
+  ├── sale_channel       -- e.g. 'shopify', 'in_person'
+  ├── channel_sale_price -- sale price on non-Shopify channel
+  ├── ambassador_id      -- ambassador who handled the item (for commission tracking)
+  ├── ambassador_commission       -- commission amount owed to ambassador
+  ├── ambassador_commission_paid  -- boolean, default false
+  ├── ambassador_commission_paid_date
+  └── campus_id          -- FK → campuses.id; identifies which campus this item belongs to
 
 item_images            -- multiple images per item (up to 4)
   └── item_id, image_url, display_order
 
+item_templates         -- reusable item metadata templates by category
+  └── id, category, subcategory, description, dim_w, dim_d, dim_h,
+      color, material, style, condition, created_by, created_by_name, created_at
+
 donations
-  └── id, donor_id, date_accepted
+  └── id, donor_id, date_accepted, notes, tote_number (auto-incrementing sequence)
 
 donors
   └── id, donor_name, donor_email, phone_number, address, participation_status
 
 participation_agreements
-  └── first_name, last_name, email, agreement_type, venmo_handle, pdf_url, ...
+  └── id, first_name, mi, last_name, address, city, state_abbr, zip,
+      email, phone, agreement_type, consignment_acks (JSONB), venmo_handle,
+      print_name, signature_data, pdf_url, donor_id, submitted_at, created_at
 
 tote_requests
-  └── donor_id, student_name/email/phone/address, status, assigned_to (ambassador)
+  ├── id, donor_id, student_name, student_email, student_phone, student_address
+  ├── venmo_handle, item_types, status (default 'pending')
+  ├── assigned_to (ambassador uuid), campus_id
+  ├── requested_at, created_at
+  ├── tote_delivered_at, tote_picked_up_at
+  ├── pickup_window, pickup_scheduled_at, pickup_reminder_sent
+  ├── scheduled_at, calcom_booking_uid, calcom_event_uri
+  ├── reminder_sent, notes
+  └── (campus_id already present — multi-campus ready)
 
 ambassador_profiles
-  └── id (= auth.users.id), full_name, email, active
+  └── id (= auth.users.id), full_name, email, active,
+      commission_rate (default 10%), calcom_url,
+      last_recap_sent_at, created_by, created_at
+
+campuses
+  └── id (UUID PK), name, city, campus_tag (UNIQUE, e.g. 'campus:wake-forest'),
+      active (boolean, default true), created_at
 ```
 
 ### Payout Logic
@@ -183,7 +214,7 @@ done
 | `donor-waiver` | None (legacy) | PDF upload to `waivers` storage bucket |
 | `email-notifications` | Optional secret header | 30-day reminder emails via Resend; groups by donor |
 | `manage-users` | Admin JWT | Create / list / remove / reset-password ambassador accounts |
-| `shopify-publish` | Staff JWT | Create Shopify product, publish to ALL channels, update item status |
+| `shopify-publish` | Staff JWT | Create Shopify product with campus tag, publish to ALL channels, update item status |
 | `shopify-webhook` | Shopify HMAC | orders/paid → mark sold; orders/cancelled → revert to listed; products/delete → unlist |
 | `submit-agreement` | None (public) | Accept participation agreement PDF, store in `agreements` bucket, link to donor |
 | `suggest-price` | Staff JWT | Claude Haiku price suggestion with condition-based floor enforcement |
@@ -207,11 +238,13 @@ Set in Supabase dashboard → Project Settings → Edge Functions → Secrets:
 | `SUPABASE_ANON_KEY` | manage-users | Auto-injected by Supabase runtime |
 
 ### shopify-publish details
-- Creates Shopify product with title, price, and image
+- Creates Shopify product with title, price, image, and campus tag (e.g. `campus:wake-forest`)
+- Campus tag is derived from the item's `campus_id` → `campuses.campus_tag`
 - Fetches all publications via `GET /publications.json` and posts to every one
 - 422 response = already published = not an error (idempotent)
 - Saves `shopify_product_id`, `shopify_variant_id`, `retail_price`, sets `status = 'listed'`
 - Body: `{ itemId, price, retail_price?, title? }`
+- **Shopify Collections** should be set up per campus using the condition "product tag equals campus:wake-forest" (or campus:elon, etc.) to auto-group items by campus for buyers
 
 ### shopify-webhook details
 - Verifies Shopify HMAC signature (constant-time comparison) — returns 503 if secret not configured
@@ -251,14 +284,32 @@ ALTER TABLE donation_items ADD COLUMN IF NOT EXISTS venmo_handle TEXT;
 
 -- Stage 2
 ALTER TABLE donation_items ADD COLUMN IF NOT EXISTS retail_price NUMERIC;
+
+-- Multi-campus (applied to production 2026-11-21)
+CREATE TABLE IF NOT EXISTS campuses (
+  id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name         TEXT NOT NULL,
+  city         TEXT NOT NULL,
+  campus_tag   TEXT NOT NULL UNIQUE,
+  active       BOOLEAN NOT NULL DEFAULT true,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO campuses (name, city, campus_tag) VALUES
+  ('Wake Forest University', 'Winston-Salem', 'campus:wake-forest');
+ALTER TABLE donation_items ADD COLUMN IF NOT EXISTS campus_id UUID REFERENCES campuses(id);
+UPDATE donation_items SET campus_id = (SELECT id FROM campuses WHERE campus_tag = 'campus:wake-forest')
+  WHERE campus_id IS NULL;
 ```
 
 ### Other tables (not in migration files)
 - `participation_agreements` — created separately; stores donor agreement submissions
 - `donor_waivers` — PDF waiver records linked to donors
-- `ambassador_profiles` — mirrors `auth.users` for ambassador management
-- `totes` — tote bag inventory
-- `tote_requests` — pickup request records
+- `ambassador_profiles` — mirrors `auth.users` for ambassador management; includes `calcom_url`, `commission_rate` (default 10%), `last_recap_sent_at`
+- `item_templates` — reusable item metadata templates by category/subcategory; used in Add Item flow
+- `totes` — tote bag inventory: `id, tote_number (auto-seq), tote_label, donor_id, pickup_date, created_by, notes`
+- `tote_requests` — pickup request records; `campus_id` column already present (multi-campus ready)
+- `shopify_webhook_log` — logs every inbound Shopify webhook: `id, topic, shopify_id, payload (JSONB), processed, error, created_at`
+- `campuses` — one row per campus: `id, name, city, campus_tag (unique), active, created_at`. Production has Wake Forest only. Dev adds Elon for multi-campus testing.
 
 ### Storage buckets
 | Bucket | Contents | Public |
@@ -266,6 +317,51 @@ ALTER TABLE donation_items ADD COLUMN IF NOT EXISTS retail_price NUMERIC;
 | `inventory` | Item photos | Yes |
 | `agreements` | Signed agreement PDFs | Yes (URL-guessed) |
 | `waivers` | Legacy waiver PDFs | Yes |
+
+---
+
+## Development Environment (Dev Stack)
+
+A parallel dev environment exists for building and testing new features without touching production. See `campus-reclaimed-dev-environment.docx` for the full setup walkthrough.
+
+### Dev stack components
+
+| Component | Production | Development |
+|-----------|-----------|-------------|
+| Supabase project | `vkfzeojkxfuehgtwysrn` | `<dev-ref>` (TBD — set when created) |
+| App Runner service | `campus-reclaimed` | `campus-reclaimed-dev` |
+| ECR image tag | `:latest` | `:dev` |
+| Deploy script | `aws-deploy.sh` | `aws-deploy-dev.sh` |
+| Shopify store | Production store | Shopify dev store (free, Partners) |
+| Campuses | Wake Forest only | Wake Forest + Elon (test) |
+
+### Dev deploy
+```bash
+rm -rf dist && ./aws-deploy-dev.sh
+```
+`aws-deploy-dev.sh` is identical to `aws-deploy.sh` except it uses dev Supabase credentials and pushes the `:dev` ECR tag.
+
+### Dev Supabase setup
+1. pg_dump production → pg_restore into new Supabase project
+2. Insert Elon campus in dev SQL Editor:
+   ```sql
+   INSERT INTO campuses (name, city, campus_tag) VALUES ('Elon University', 'Elon', 'campus:elon');
+   ```
+3. Deploy all edge functions to dev project ref
+4. Set dev Supabase secrets — same keys as production but pointing to Shopify dev store
+
+### Shopify dev store
+- Free via Shopify Partners account
+- Dev `shopify-publish` and `shopify-webhook` secrets point to this store
+- Shopify webhooks configured to post to: `https://<dev-ref>.supabase.co/functions/v1/shopify-webhook`
+- Completely isolated from production Shopify store
+
+### Deploy all functions to dev
+```bash
+for fn in analyze-item donor-waiver email-notifications manage-users shopify-publish shopify-webhook submit-agreement suggest-price tote-request; do
+  supabase functions deploy $fn --no-verify-jwt --project-ref <dev-ref>
+done
+```
 
 ---
 
@@ -293,7 +389,8 @@ supabase functions serve <function-name>
 |----------|-----------|
 | ECR repository | `campus-reclaimed` |
 | App Runner service | `campus-reclaimed` |
-| IAM role | `AppRunnerECRAccessRole` |
+| App Runner service (dev) | `campus-reclaimed-dev` |
+| IAM role | `AppRunnerECRAccessRole` (shared by prod and dev) |
 | Region | `us-east-1` |
 | Container port | `8080` |
 | Health check | `GET /health` → `200 ok` |
@@ -310,8 +407,8 @@ App Runner auto-deploys when a new image is pushed to ECR (no manual trigger nee
 | Shopify | Product listings, order webhooks | Supabase secrets |
 | Resend | Transactional email | Supabase secret `RESEND_API_KEY` |
 | Anthropic (Claude Haiku) | Item identification, price suggestions | Supabase secret `ANTHROPIC_API_KEY` |
-| AWS ECR | Container registry | `aws-deploy.sh` |
-| AWS App Runner | Container hosting | `aws-deploy.sh` |
+| AWS ECR | Container registry | `aws-deploy.sh` / `aws-deploy-dev.sh` |
+| AWS App Runner | Container hosting | `aws-deploy.sh` / `aws-deploy-dev.sh` |
 
 **Resend verified domain:** `campusreclaimed.com`  
 **From address used in code:** `noreply@campusreclaimed.com`, `info@campusreclaimed.com`  
@@ -325,7 +422,9 @@ App Runner auto-deploys when a new image is pushed to ECR (no manual trigger nee
 - **Agreement type:** `donation` items have no payout obligation. `consignment` items owe the consignor a percentage. The payout UI hides all calculation fields for donation items.
 - **Item status flow:** `in_storage` → `listed` (on Shopify publish) → `sold` (on Shopify order webhook) → reverts to `listed` on order cancel. Staff can also set `claimed` or `removed` manually.
 - **Image storage:** New items use `item_images` table (multi-image). Legacy items may have `item_image_url` on the row directly. Code checks both.
-- **Ambassador assignment:** Tote requests go to the active ambassador with the fewest open `pending`/`in_progress` requests (load balancing).
+- **Ambassador assignment:** Tote requests go to the active ambassador with the fewest open `pending`/`in_progress` requests (load balancing). On a tie, the ambassador whose most recent open request is oldest wins.
+- **Campus tagging:** Every `donation_item` has a `campus_id` FK to the `campuses` table. All production items are tagged as Wake Forest. When publishing to Shopify, the `campus_tag` (e.g. `campus:wake-forest`) is added as a Shopify product tag so items can be grouped into campus-specific Shopify Collections.
+- **Single Shopify store:** All campuses share one Shopify store. Campus separation is handled via Shopify product tags and Collections, not separate stores.
 - **No SKUs currently:** Items created before the ambassador intake system have no SKU. SKU assignment will come with the ambassador intake flow (Stage 3+).
 
 ---
