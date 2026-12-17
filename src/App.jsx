@@ -40,7 +40,7 @@ const HERO_IMAGE = 'https://images.unsplash.com/photo-1523240795612-9a054b0db644
 
 /* ─── constants ─── */
 const EMPTY_DONOR = { donorName: '', donorEmail: '', address: '', phoneNumber: '' };
-const EMPTY_ITEM = { itemDescription: '', storageLocation: '', category: '', metadata: {}, agreementType: '' };
+const EMPTY_ITEM = { itemDescription: '', storageLocation: '', category: '', metadata: {}, agreementType: '', campusId: '' };
 
 /* ─── Shopify-aligned category metadata options ─── */
 const CLOTHING_SUBCATEGORIES = [
@@ -441,6 +441,7 @@ function App() {
   const [sendingPickupSchedule, setSendingPickupSchedule] = useState(null); // req.id being scheduled
   const [itemTemplates, setItemTemplates]               = useState([]); // templates matching current subcategory
   const [saveAsTemplate, setSaveAsTemplate]             = useState(false); // checkbox on save form
+  const [campuses, setCampuses]                         = useState([]); // active campuses for campus selector
 
   /* ════════════════════════════════════════════════
      DONOR SEARCH (for donation form)
@@ -541,6 +542,13 @@ function App() {
   }, []);
 
   useEffect(() => { if (tab === 'inventory') fetchItems(); }, [tab, fetchItems]);
+
+  // Load campuses once on mount for the Add Item campus selector
+  useEffect(() => {
+    if (!supabase) return;
+    supabase.from('campuses').select('id, name').eq('active', true).order('name')
+      .then(({ data }) => { if (data) setCampuses(data); });
+  }, [supabase]);
 
   /* ── derived: filtered + sorted inventory view (client-side, no refetch per keystroke) ── */
   const items = useMemo(() => {
@@ -1514,6 +1522,7 @@ function App() {
               return Object.keys(itemMeta).length > 0 ? itemMeta : null;
             })(),
             agreement_type: item.agreementType || null,
+            campus_id: item.campusId || (campuses.length === 1 ? campuses[0].id : null),
             uploaded_by: session?.user?.id || null,
           }])
           .select('id').single();
@@ -3179,6 +3188,16 @@ function App() {
                                 onChange={e => handleItemChange(item._key, 'storageLocation', e.target.value)}
                                 required placeholder="Building A, Shelf 12" />
                             </div>
+                            {campuses.length > 1 && (
+                              <div className="cr-field">
+                                <label>Campus</label>
+                                <select value={item.campusId || ''}
+                                  onChange={e => handleItemChange(item._key, 'campusId', e.target.value)}>
+                                  <option value="">Select campus…</option>
+                                  {campuses.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                                </select>
+                              </div>
+                            )}
                             <div className="cr-field">
                               <label>
                                 Photos <span className="cr-hint">(up to 5)</span>

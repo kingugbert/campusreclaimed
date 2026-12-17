@@ -117,9 +117,30 @@ function buildBodyHtml(item: Record<string, unknown>): string {
   return lines.join('\n');
 }
 
-function buildTags(item: Record<string, unknown>): string[] {
+// Resolve the campus tag (e.g. "campus:wake-forest") for an item.
+// Uses the item's campus_id; if unset (older items, or single-campus intake
+// where the dropdown is hidden), falls back to the only active campus.
+async function resolveCampusTag(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  campusId: string | null | undefined,
+): Promise<string | null> {
+  if (campusId) {
+    const { data, error } = await supabase.from("campuses").select("campus_tag").eq("id", campusId).maybeSingle();
+    if (error) console.error("Campus lookup failed:", error.message);
+    if (data?.campus_tag) return data.campus_tag as string;
+  }
+  const { data: active, error: activeErr } = await supabase.from("campuses").select("campus_tag").eq("active", true);
+  if (activeErr) console.error("Active campus lookup failed:", activeErr.message);
+  if (active && active.length === 1) return active[0].campus_tag as string;
+  console.warn("No campus tag resolved for item (campus_id missing and multiple/zero active campuses)");
+  return null;
+}
+
+function buildTags(item: Record<string, unknown>, campusTag?: string | null): string[] {
   const meta = (item.metadata as Record<string, string>) || {};
   const tags = ['campus-reclaimed'];
+  if (campusTag)           tags.push(campusTag);
   if (item.category)       tags.push((item.category as string).toLowerCase().replace(/\s+/g, '-'));
   if (meta.subcategory)    tags.push(meta.subcategory.toLowerCase().replace(/[^a-z0-9]+/g, '-'));
   if (meta.gender)         tags.push(meta.gender.toLowerCase());
@@ -203,6 +224,7 @@ serve(async (req) => {
     if (!shopifyStore) return new Response(JSON.stringify({ error: "SHOPIFY_STORE_DOMAIN not configured" }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
     const accessToken = await getShopifyAccessToken(shopifyStore);
+    const campusTag = await resolveCampusTag(supabase, item.campus_id as string | null);
 
     // Build image list — prefer item_images table (multi-photo), fall back to item_image_url
     const itemImages = (item.item_images || [])
@@ -218,7 +240,7 @@ serve(async (req) => {
         body_html: buildBodyHtml(item),
         vendor: "Campus Reclaimed",
         product_type: item.category || "Donated Item",
-        tags: buildTags(item).join(', '),
+        tags: buildTags(item, campusTag).join(', '),
         metafields: buildMetafields(item),
         variants: [{
           price: price.toString(),
