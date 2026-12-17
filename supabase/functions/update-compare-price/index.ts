@@ -11,6 +11,21 @@ const json = (data: unknown, status = 200) =>
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
 
+async function getShopifyAccessToken(shopifyStore: string): Promise<string> {
+  const staticToken = Deno.env.get("SHOPIFY_ADMIN_API_TOKEN");
+  if (staticToken) return staticToken;
+  const clientId = Deno.env.get("SHOPIFY_CLIENT_ID");
+  const clientSecret = Deno.env.get("SHOPIFY_CLIENT_SECRET");
+  if (!clientId || !clientSecret) throw new Error("No Shopify auth credentials configured");
+  const res = await fetch(`https://${shopifyStore}/admin/oauth/access_token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, grant_type: "client_credentials" }),
+  });
+  if (!res.ok) throw new Error(`Token exchange failed: ${res.status} ${await res.text()}`);
+  return (await res.json()).access_token;
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
 
@@ -18,9 +33,8 @@ Deno.serve(async (req) => {
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
     const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     const shopifyStore = Deno.env.get("SHOPIFY_STORE_DOMAIN");
-    const accessToken = Deno.env.get("SHOPIFY_ACCESS_TOKEN");
 
-    if (!shopifyStore || !accessToken) return json({ error: "Shopify credentials not configured" }, 500);
+    if (!shopifyStore) return json({ error: "SHOPIFY_STORE_DOMAIN not configured" }, 500);
 
     const supabase = createClient(supabaseUrl, serviceKey);
     const body = await req.json();
@@ -48,6 +62,9 @@ Deno.serve(async (req) => {
         error: `Original retail price ($${compareAtPrice}) must be higher than the listing price ($${item.retail_price})`,
       }, 400);
     }
+
+    // ── Get Shopify access token ──
+    const accessToken = await getShopifyAccessToken(shopifyStore);
 
     // ── Update Shopify variant ──
     const shopifyRes = await fetch(
