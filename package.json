@@ -14,7 +14,8 @@
     "jspdf": "^4.2.0",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
-    "react-signature-canvas": "^1.1.0-alpha.2"
+    "react-signature-canvas": "^1.1.0-alpha.2",
+    "read-excel-file": "^9.3.29"
   },
   "devDependencies": {
     "@types/react": "^18.2.43",

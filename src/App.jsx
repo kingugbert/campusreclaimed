@@ -199,11 +199,236 @@ function ParticipationBadge({ status, large = false }) {
 }
 
 /* ================================================================== */
+// Reference price list: admin imports an Excel/CSV of original retail prices.
+// Look Up (edge function lookup-retail-price) matches items against it before searching the web.
+const parsePriceCell = (v) => {
+  if (typeof v === 'number') return v > 0 ? v : null;
+  const n = parseFloat(String(v ?? '').replace(/[$,\s]/g, ''));
+  return Number.isFinite(n) && n > 0 ? n : null;
+};
+const parseCsvText = (text) => {
+  const rows = []; let row = [], cur = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"' && text[i + 1] === '"') { cur += '"'; i++; } else if (c === '"') q = false; else cur += c; }
+    else if (c === '"') q = true;
+    else if (c === ',') { row.push(cur); cur = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(cur); rows.push(row); row = []; cur = ''; }
+    else cur += c;
+  }
+  if (cur !== '' || row.length) { row.push(cur); rows.push(row); }
+  return rows;
+};
+const PRICE_FIELDS = [
+  { key: 'name',        label: 'Item name / description', re: /^(item|name|product|description|title)/i, required: true },
+  { key: 'price',       label: 'Retail price',            re: /(retail|msrp|price|cost|\$)/i,           required: true },
+  { key: 'category',    label: 'Category',                re: /^(category|dept|department)/i },
+  { key: 'subcategory', label: 'Type / subcategory',      re: /^(type|subcat|sub-cat|kind)/i },
+  { key: 'brand',       label: 'Brand',                   re: /^(brand|make|manufacturer)/i },
+];
+
+function ReferencePricesPanel({ supabase }) {
+  const [open, setOpen]       = React.useState(false);
+  const [count, setCount]     = React.useState(null);
+  const [list, setList]       = React.useState([]);
+  const [search, setSearch]   = React.useState('');
+  const [file, setFile]       = React.useState(null);   // { name, headers, rows }
+  const [map, setMap]         = React.useState({});     // field key -> column index (or '')
+  const [defCat, setDefCat]   = React.useState('Furniture');
+  const [replace, setReplace] = React.useState(false);
+  const [busy, setBusy]       = React.useState(false);
+  const [msg, setMsg]         = React.useState(null);
+
+  const loadList = React.useCallback(async () => {
+    if (!supabase) return;
+    let q = supabase.from('reference_prices').select('*', { count: 'exact' }).order('created_at', { ascending: false }).limit(100);
+    if (search.trim()) q = q.ilike('name', `%${search.trim()}%`);
+    const { data, count: c, error } = await q;
+    if (error) { setMsg({ type: 'error', text: `Could not load price list: ${error.message} (has the reference_prices SQL been run?)` }); return; }
+    setList(data || []);
+    if (!search.trim()) setCount(c ?? (data || []).length);
+  }, [supabase, search]);
+
+  React.useEffect(() => { if (open) loadList(); }, [open, loadList]);
+
+  const onFile = async (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = '';
+    if (!f) return;
+    setMsg(null);
+    try {
+      let data;
+      if (/\.csv$/i.test(f.name)) data = parseCsvText(await f.text());
+      else if (/\.xlsx$/i.test(f.name)) {
+        const { readSheet } = await import('read-excel-file/browser');
+        data = await readSheet(f);
+      } else { setMsg({ type: 'error', text: 'Please choose an .xlsx or .csv file (save older .xls files as .xlsx first).' }); return; }
+      data = (data || []).filter(r => r.some(c => c !== null && c !== undefined && String(c).trim() !== ''));
+      if (data.length < 2) { setMsg({ type: 'error', text: 'That file has no data rows.' }); return; }
+      const headers = data[0].map(h => String(h ?? '').trim());
+      const guess = {};
+      PRICE_FIELDS.forEach(fl => {
+        const idx = headers.findIndex((h, i) => fl.re.test(h) && !Object.values(guess).includes(i));
+        guess[fl.key] = idx >= 0 ? idx : '';
+      });
+      setFile({ name: f.name, headers, rows: data.slice(1) });
+      setMap(guess);
+    } catch (err) { setMsg({ type: 'error', text: `Could not read file: ${err.message}` }); }
+  };
+
+  const cell = (r, key) => (map[key] === '' || map[key] === undefined) ? '' : String(r[map[key]] ?? '').trim();
+  const prepared = file ? file.rows.map(r => ({
+    name: cell(r, 'name'),
+    price: parsePriceCell(map.price === '' ? null : r[map.price]),
+    category: cell(r, 'category') || defCat,
+    subcategory: cell(r, 'subcategory') || null,
+    brand: cell(r, 'brand') || null,
+  })) : [];
+  const valid = prepared.filter(r => r.name && r.price);
+  const skipped = prepared.length - valid.length;
+
+  const doImport = async () => {
+    if (map.name === '' || map.price === '') { setMsg({ type: 'error', text: 'Choose which columns hold the item name and the price.' }); return; }
+    if (!valid.length) { setMsg({ type: 'error', text: 'No valid rows (each needs a name and a price above 0).' }); return; }
+    if (replace && !window.confirm('Replace the whole existing price list with this file?')) return;
+    setBusy(true); setMsg(null);
+    try {
+      if (replace) {
+        const { error } = await supabase.from('reference_prices').delete().not('id', 'is', null);
+        if (error) throw error;
+      }
+      const rows = valid.map(r => ({ ...r, source: file.name }));
+      for (let i = 0; i < rows.length; i += 500) {
+        const { error } = await supabase.from('reference_prices').insert(rows.slice(i, i + 500));
+        if (error) throw error;
+      }
+      setMsg({ type: 'success', text: `Imported ${rows.length} prices${skipped ? ` (skipped ${skipped} rows without a name or valid price)` : ''}.` });
+      setFile(null);
+      loadList();
+    } catch (err) {
+      setMsg({ type: 'error', text: `Import failed: ${err.message}. If this says "row-level security", the admin write policies on reference_prices have not been created.` });
+    } finally { setBusy(false); }
+  };
+
+  const del = async (id) => {
+    const { error } = await supabase.from('reference_prices').delete().eq('id', id);
+    if (error) { setMsg({ type: 'error', text: error.message }); return; }
+    setList(l => l.filter(r => r.id !== id));
+    setCount(c => (c == null ? c : c - 1));
+  };
+
+  const sel = { fontSize: '0.8rem', padding: '0.25rem 0.4rem', borderRadius: 4, border: '1px solid #d1d5db' };
+  return (
+    <div style={{ marginTop: '1.5rem', border: '1px solid #e5e7eb', borderRadius: 8, overflow: 'hidden' }}>
+      <div onClick={() => setOpen(o => !o)} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.75rem 1rem', background: '#f9fafb', cursor: 'pointer', userSelect: 'none' }}>
+        <span style={{ fontWeight: 600, fontSize: '0.9rem' }}>💲 Reference Retail Prices</span>
+        <span style={{ fontSize: '0.8rem', color: '#6b7280' }}>{open ? '▲ Collapse' : '▼ Expand'}</span>
+      </div>
+      {open && (
+        <div style={{ padding: '1rem' }}>
+          <p style={{ fontSize: '0.8rem', color: '#6b7280', margin: '0 0 0.75rem' }}>
+            Import a spreadsheet of original retail prices. New items are matched against this list first; items with no close match fall back to the web "Look Up" search.
+          </p>
+          {msg && <p style={{ fontSize: '0.8rem', padding: '0.4rem 0.6rem', borderRadius: 4, margin: '0 0 0.75rem', background: msg.type === 'error' ? '#fef2f2' : '#f0fdf4', color: msg.type === 'error' ? '#b91c1c' : '#15803d', border: `1px solid ${msg.type === 'error' ? '#fecaca' : '#bbf7d0'}` }}>{msg.text}</p>}
+
+          {!file ? (
+            <label style={{ display: 'inline-block', fontSize: '0.82rem', padding: '0.4rem 0.8rem', border: '1px solid #d1d5db', borderRadius: 6, cursor: 'pointer', background: '#fff' }}>
+              📂 Choose Excel (.xlsx) or CSV file…
+              <input type="file" accept=".xlsx,.csv" onChange={onFile} style={{ display: 'none' }} />
+            </label>
+          ) : (
+            <div style={{ border: '1px solid #e5e7eb', borderRadius: 6, padding: '0.75rem', marginBottom: '0.75rem' }}>
+              <div style={{ fontSize: '0.82rem', fontWeight: 600, marginBottom: 8 }}>{file.name} — {file.rows.length} rows</div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(210px, 1fr))', gap: '0.5rem', marginBottom: 8 }}>
+                {PRICE_FIELDS.map(fl => (
+                  <label key={fl.key} style={{ fontSize: '0.75rem', color: '#374151', display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    {fl.label}{fl.required && ' *'}
+                    <select style={sel} value={map[fl.key] ?? ''} onChange={e => setMap(m => ({ ...m, [fl.key]: e.target.value === '' ? '' : Number(e.target.value) }))}>
+                      <option value="">{fl.required ? '— choose column —' : '— none —'}</option>
+                      {file.headers.map((h, i) => <option key={i} value={i}>{h || `(column ${i + 1})`}</option>)}
+                    </select>
+                  </label>
+                ))}
+                {map.category === '' && (
+                  <label style={{ fontSize: '0.75rem', color: '#374151', display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    Category for every row
+                    <select style={sel} value={defCat} onChange={e => setDefCat(e.target.value)}>
+                      {['Furniture', 'Clothing', 'Electronics', 'Books', 'Kitchen', 'Other'].map(c => <option key={c}>{c}</option>)}
+                    </select>
+                  </label>
+                )}
+              </div>
+              <div style={{ fontSize: '0.78rem', color: '#6b7280', marginBottom: 8 }}>
+                {valid.length} usable rows{skipped > 0 && `, ${skipped} will be skipped (no name or no valid price)`}.
+                {valid[0] && <> First row: <strong>{valid[0].name}</strong> — ${valid[0].price.toFixed(2)} ({valid[0].category})</>}
+              </div>
+              <label style={{ fontSize: '0.78rem', display: 'flex', gap: 6, alignItems: 'center', marginBottom: 8 }}>
+                <input type="checkbox" checked={replace} onChange={e => setReplace(e.target.checked)} />
+                Replace the existing list (otherwise these rows are added to it)
+              </label>
+              <button onClick={doImport} disabled={busy} style={{ fontSize: '0.8rem', padding: '0.35rem 0.9rem', borderRadius: 6, border: 'none', background: '#16a34a', color: '#fff', cursor: 'pointer', marginRight: 8 }}>{busy ? 'Importing…' : `Import ${valid.length} prices`}</button>
+              <button onClick={() => setFile(null)} disabled={busy} style={{ fontSize: '0.8rem', padding: '0.35rem 0.9rem', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}>Cancel</button>
+            </div>
+          )}
+
+          <div style={{ display: 'flex', gap: '0.75rem', margin: '0.75rem 0', alignItems: 'center' }}>
+            <input type="search" placeholder="Search the price list…" value={search} onChange={e => setSearch(e.target.value)} style={{ ...sel, flex: 1, maxWidth: 280 }} />
+            <span style={{ fontSize: '0.78rem', color: '#6b7280', marginLeft: 'auto' }}>{count == null ? '' : `${count} price${count !== 1 ? 's' : ''} in list`}</span>
+          </div>
+          {list.length > 0 && (
+            <table style={{ width: '100%', fontSize: '0.78rem', borderCollapse: 'collapse' }}>
+              <thead><tr style={{ background: '#f3f4f6', textAlign: 'left' }}>
+                {['Item', 'Category', 'Type', 'Brand', 'Price', ''].map(h => <th key={h} style={{ padding: '0.3rem 0.5rem', borderBottom: '1px solid #e5e7eb' }}>{h}</th>)}
+              </tr></thead>
+              <tbody>{list.map(r => (
+                <tr key={r.id} style={{ borderBottom: '1px solid #f3f4f6' }}>
+                  <td style={{ padding: '0.3rem 0.5rem' }}>{r.name}</td>
+                  <td style={{ padding: '0.3rem 0.5rem' }}>{r.category}</td>
+                  <td style={{ padding: '0.3rem 0.5rem' }}>{r.subcategory || '—'}</td>
+                  <td style={{ padding: '0.3rem 0.5rem' }}>{r.brand || '—'}</td>
+                  <td style={{ padding: '0.3rem 0.5rem', whiteSpace: 'nowrap' }}>${Number(r.price).toFixed(2)}</td>
+                  <td style={{ padding: '0.3rem 0.5rem' }}><button onClick={() => del(r.id)} style={{ fontSize: '0.72rem', color: '#dc2626', background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}>Delete</button></td>
+                </tr>))}</tbody>
+            </table>
+          )}
+          {count > 100 && !search.trim() && <p style={{ fontSize: '0.72rem', color: '#9ca3af' }}>Showing the 100 most recent. Use search to find others.</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ================================================================== */
 function ReferenceTemplatesPanel({ supabase }) {
   const [open, setOpen] = React.useState(false);
   const [templates, setTemplates] = React.useState([]);
   const [loading, setLoading] = React.useState(false);
   const [catFilter, setCatFilter] = React.useState('');
+  const [editId, setEditId] = React.useState(null);        // template whose measurements are being edited
+  const [editDims, setEditDims] = React.useState({ w: '', d: '', h: '', lb: '' });
+  const [editMsg, setEditMsg] = React.useState(null);
+
+  const startEdit = (t) => {
+    setEditId(t.id);
+    setEditDims({ w: t.dim_w ?? '', d: t.dim_d ?? '', h: t.dim_h ?? '', lb: t.weight_lbs ?? '' });
+    setEditMsg(null);
+  };
+
+  // Update the template's measurements (inches). Blank/0 clears a dimension.
+  const saveDims = async (id) => {
+    const toNum = (v) => { const n = parseFloat(v); return Number.isFinite(n) && n > 0 ? n : null; };
+    const updates = { dim_w: toNum(editDims.w), dim_d: toNum(editDims.d), dim_h: toNum(editDims.h), weight_lbs: toNum(editDims.lb) };
+    const { data, error } = await supabase.from('item_templates').update(updates).eq('id', id).select();
+    if (error) { setEditMsg(`Could not save: ${error.message}`); return; }
+    // RLS blocks updates silently (0 rows, no error), so check that a row actually changed
+    if (!data || data.length === 0) {
+      setEditMsg('Not saved: your account is not allowed to update templates (an UPDATE policy on item_templates is needed).');
+      return;
+    }
+    setTemplates(ts => ts.map(t => t.id === id ? { ...t, ...updates } : t));
+    setEditId(null);
+    setEditMsg(null);
+  };
 
   const load = async () => {
     if (!supabase) return;
@@ -246,6 +471,7 @@ function ReferenceTemplatesPanel({ supabase }) {
             <button onClick={load} style={{ fontSize: '0.78rem', padding: '0.25rem 0.6rem', borderRadius: 4, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}>↻ Refresh</button>
             <span style={{ fontSize: '0.78rem', color: '#6b7280', marginLeft: 'auto' }}>{templates.length} template{templates.length !== 1 ? 's' : ''}</span>
           </div>
+          {editMsg && <p style={{ fontSize: '0.8rem', color: '#b91c1c', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 4, padding: '0.4rem 0.6rem', margin: '0 0 0.6rem' }}>{editMsg}</p>}
           {loading ? <p style={{ fontSize: '0.82rem', color: '#6b7280' }}>Loading…</p> : templates.length === 0 ? (
             <p style={{ fontSize: '0.82rem', color: '#9ca3af', fontStyle: 'italic' }}>No templates saved yet. Check "Save as template" when adding items.</p>
           ) : (
@@ -255,7 +481,7 @@ function ReferenceTemplatesPanel({ supabase }) {
                   <th style={{ padding: '0.3rem 0.5rem', borderBottom: '1px solid #e5e7eb' }}>Category</th>
                   <th style={{ padding: '0.3rem 0.5rem', borderBottom: '1px solid #e5e7eb' }}>Type</th>
                   <th style={{ padding: '0.3rem 0.5rem', borderBottom: '1px solid #e5e7eb' }}>Description</th>
-                  <th style={{ padding: '0.3rem 0.5rem', borderBottom: '1px solid #e5e7eb' }}>Dimensions</th>
+                  <th style={{ padding: '0.3rem 0.5rem', borderBottom: '1px solid #e5e7eb' }}>Size / weight</th>
                   <th style={{ padding: '0.3rem 0.5rem', borderBottom: '1px solid #e5e7eb' }}>Added by</th>
                   <th style={{ padding: '0.3rem 0.5rem', borderBottom: '1px solid #e5e7eb' }}></th>
                 </tr>
@@ -264,14 +490,44 @@ function ReferenceTemplatesPanel({ supabase }) {
                 {templates.map(t => (
                   <tr key={t.id} style={{ borderBottom: '1px solid #f3f4f6' }}>
                     <td style={{ padding: '0.3rem 0.5rem' }}>{t.category}</td>
-                    <td style={{ padding: '0.3rem 0.5rem' }}>{t.subcategory || '—'}</td>
+                    <td style={{ padding: '0.3rem 0.5rem' }}>{t.subcategory || '—'}{t.is_reference && <span style={{ marginLeft: 6, fontSize: '0.65rem', background: '#dbeafe', color: '#1d4ed8', borderRadius: 8, padding: '1px 6px' }}>Reference</span>}</td>
                     <td style={{ padding: '0.3rem 0.5rem', maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.description || '—'}</td>
                     <td style={{ padding: '0.3rem 0.5rem', whiteSpace: 'nowrap' }}>
-                      {(t.dim_w || t.dim_d || t.dim_h) ? [t.dim_w, t.dim_d, t.dim_h].filter(Boolean).join('×') + '"' : '—'}
+                      {editId === t.id ? (
+                        <span style={{ display: 'inline-flex', gap: 4, alignItems: 'center' }}>
+                          {[['w', 'W"'], ['d', 'D"'], ['h', 'H"']].map(([k, ph], i) => (
+                            <React.Fragment key={k}>
+                              {i > 0 && <span>×</span>}
+                              <input type="number" step="0.5" min="0" placeholder={ph} value={editDims[k]}
+                                onChange={e => setEditDims(p => ({ ...p, [k]: e.target.value }))}
+                                style={{ width: 58, fontSize: '0.78rem', padding: '0.15rem 0.3rem', border: '1px solid #d1d5db', borderRadius: 4 }} />
+                            </React.Fragment>
+                          ))}
+                          <span>·</span>
+                          <input type="number" step="0.1" min="0" placeholder="lb" value={editDims.lb}
+                            onChange={e => setEditDims(p => ({ ...p, lb: e.target.value }))}
+                            style={{ width: 58, fontSize: '0.78rem', padding: '0.15rem 0.3rem', border: '1px solid #d1d5db', borderRadius: 4 }} />
+                        </span>
+                      ) : (
+                        [(t.dim_w || t.dim_d || t.dim_h) ? [t.dim_w, t.dim_d, t.dim_h].filter(Boolean).join('×') + '"' : null,
+                         t.weight_lbs ? `${t.weight_lbs} lb` : null].filter(Boolean).join(' · ') || '—'
+                      )}
                     </td>
                     <td style={{ padding: '0.3rem 0.5rem', color: '#6b7280' }}>{t.created_by_name || '—'}</td>
-                    <td style={{ padding: '0.3rem 0.5rem' }}>
-                      <button onClick={() => del(t.id)} style={{ fontSize: '0.72rem', color: '#dc2626', background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}>Delete</button>
+                    <td style={{ padding: '0.3rem 0.5rem', whiteSpace: 'nowrap' }}>
+                      {editId === t.id ? (
+                        <>
+                          <button onClick={() => saveDims(t.id)} style={{ fontSize: '0.72rem', color: '#16a34a', background: 'none', border: 'none', cursor: 'pointer', padding: 0, marginRight: 8, fontWeight: 600 }}>Save</button>
+                          <button onClick={() => { setEditId(null); setEditMsg(null); }} style={{ fontSize: '0.72rem', color: '#6b7280', background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}>Cancel</button>
+                        </>
+                      ) : t.is_reference ? (
+                        <span style={{ fontSize: '0.7rem', color: '#9ca3af' }}>read-only</span>
+                      ) : (
+                        <>
+                          <button onClick={() => startEdit(t)} style={{ fontSize: '0.72rem', color: '#2563eb', background: 'none', border: 'none', cursor: 'pointer', padding: 0, marginRight: 8 }}>Edit size</button>
+                          <button onClick={() => del(t.id)} style={{ fontSize: '0.72rem', color: '#dc2626', background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}>Delete</button>
+                        </>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -621,6 +877,7 @@ function App() {
         dim_w: template.dim_w != null ? String(template.dim_w) : p.metadata.dim_w,
         dim_d: template.dim_d != null ? String(template.dim_d) : p.metadata.dim_d,
         dim_h: template.dim_h != null ? String(template.dim_h) : p.metadata.dim_h,
+        weight_lbs: template.weight_lbs != null ? String(template.weight_lbs) : p.metadata.weight_lbs,
         color: template.color || p.metadata.color,
         material: template.material || p.metadata.material,
         style: template.style || p.metadata.style,
@@ -640,6 +897,7 @@ function App() {
         subcategory: form.metadata.subcategory || null,
         description: form.itemDescription ? form.itemDescription.trim() || null : null,
         dim_w: dimW, dim_d: dimD, dim_h: dimH,
+        weight_lbs: parseFloat(form.metadata.weight_lbs) || null,
         color: form.metadata.color || null,
         material: form.metadata.material || null,
         style: form.metadata.style || null,
@@ -1201,6 +1459,7 @@ function App() {
         const imageRows = imageUrls.map((url, i) => ({ item_id: newItem.id, image_url: url, display_order: i }));
         await supabase.from('item_images').insert(imageRows);
       }
+      autoFillRetailPrice(newItem.id);
 
       // Save as template if checked
       if (saveAsTemplate) {
@@ -1679,6 +1938,7 @@ function App() {
           const { error: imgError } = await supabase.from('item_images').insert(imageRows);
           if (imgError) console.error('Image insert error:', imgError);
         }
+        autoFillRetailPrice(insertedItem.id);
         // Save as template if checked
         if (saveAsTemplate && item.category) {
           const itemMeta = { ...(item.metadata || {}) };
@@ -1788,6 +2048,14 @@ function App() {
     setPublishingItem(null);
     setPublishForm({ price: '', title: '', compareAtPrice: '' });
     setPriceSuggestion(null);
+  };
+
+  // Fire-and-forget at intake: fills compare_at_price only when the imported price list has a confident match.
+  const autoFillRetailPrice = (itemId) => {
+    if (!supabase || !itemId) return;
+    supabase.functions.invoke('lookup-retail-price', { body: { itemId, autoApply: true } })
+      .then(({ data, error }) => { if (error) console.warn('Auto retail price skipped:', error.message); else if (data?.applied) console.log('Retail price filled from price list for', itemId); })
+      .catch(e => console.warn('Auto retail price skipped:', e));
   };
 
   const lookupRetailPrice = async (itemId) => {
@@ -2516,7 +2784,7 @@ function App() {
                                           <option value="">— Pick a template —</option>
                                           {itemTemplates.map(t => (
                                             <option key={t.id} value={t.id}>
-                                              {t.subcategory || t.category}{t.description ? ` · ${t.description.slice(0, 40)}` : ''}{(t.dim_w || t.dim_h) ? ` (${[t.dim_w,t.dim_d,t.dim_h].filter(Boolean).join('×')}")` : ''}
+                                              {t.subcategory || t.category}{t.description ? ` · ${t.description.slice(0, 40)}` : ''}{(t.dim_w || t.dim_h) ? ` (${[t.dim_w,t.dim_d,t.dim_h].filter(Boolean).join('×')}")` : ''}{t.weight_lbs ? ` ${t.weight_lbs} lb` : ''}
                                             </option>
                                           ))}
                                         </select>
@@ -3107,6 +3375,7 @@ function App() {
                                           handleMetaChange(item._key, 'dim_w', updated.metadata.dim_w || '');
                                           handleMetaChange(item._key, 'dim_d', updated.metadata.dim_d || '');
                                           handleMetaChange(item._key, 'dim_h', updated.metadata.dim_h || '');
+                                          handleMetaChange(item._key, 'weight_lbs', updated.metadata.weight_lbs || '');
                                           handleMetaChange(item._key, 'color', updated.metadata.color || '');
                                           handleMetaChange(item._key, 'material', updated.metadata.material || '');
                                           handleMetaChange(item._key, 'style', updated.metadata.style || '');
@@ -3116,7 +3385,7 @@ function App() {
                                         <option value="">— Pick a template —</option>
                                         {itemTemplates.map(t => (
                                           <option key={t.id} value={t.id}>
-                                            {t.subcategory || t.category}{t.description ? ` · ${t.description.slice(0, 40)}` : ''}{(t.dim_w || t.dim_h) ? ` (${[t.dim_w,t.dim_d,t.dim_h].filter(Boolean).join('×')}")` : ''}
+                                            {t.subcategory || t.category}{t.description ? ` · ${t.description.slice(0, 40)}` : ''}{(t.dim_w || t.dim_h) ? ` (${[t.dim_w,t.dim_d,t.dim_h].filter(Boolean).join('×')}")` : ''}{t.weight_lbs ? ` ${t.weight_lbs} lb` : ''}
                                           </option>
                                         ))}
                                       </select>
@@ -3635,6 +3904,17 @@ function App() {
                         <span className={`cr-tag status ${item.status || 'in_storage'}`}>{getStatusLabel(item.status)}</span>
                         {item.price && <span className="cr-tag price">${parseFloat(item.price).toFixed(2)}</span>}
                         <span className="cr-tag location">{item.storage_location}</span>
+                        {allCampuses.length > 1 && (() => {
+                          const campusName = allCampuses.find(c => c.id === item.campus_id)?.name;
+                          return (
+                            <span className="cr-tag campus" title="Campus"
+                              style={campusName
+                                ? { background: '#eef2ff', color: '#3730a3' }
+                                : { background: '#f3f4f6', color: '#9ca3af' }}>
+                              {campusName || 'No campus'}
+                            </span>
+                          );
+                        })()}
                         <span className={`cr-tag age ${days >= 30 ? 'warn' : ''}`}>{days}d</span>
                         {item.notification_sent && <span className="cr-tag sent" title="Notification sent">Sent</span>}
                         {item.donation?.tote_number && (
@@ -4152,7 +4432,7 @@ function App() {
                                                   <div key={i} style={{display:'flex',alignItems:'center',gap:'8px',background:'#f9fafb',borderRadius:'6px',padding:'8px 10px'}}>
                                                     <span style={{fontWeight:600,color:'#16a34a',minWidth:'56px'}}>${r.price.toFixed(2)}</span>
                                                     <span style={{fontSize:'12px',color:'#6b7280',flex:1,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{r.retailer}</span>
-                                                    <a href={r.url} target="_blank" rel="noreferrer" style={{fontSize:'12px',color:'#2563eb',flexShrink:0}}>View ↗</a>
+                                                    {r.url && <a href={r.url} target="_blank" rel="noreferrer" style={{fontSize:'12px',color:'#2563eb',flexShrink:0}}>View ↗</a>}
                                                     <button type="button" className="cr-act edit" style={{fontSize:'12px',padding:'2px 10px',flexShrink:0}}
                                                       onClick={() => setPublishForm(p => ({ ...p, compareAtPrice: r.price.toFixed(2) }))}>
                                                       Use
@@ -4244,7 +4524,7 @@ function App() {
                                           <div key={i} style={{display:'flex',alignItems:'center',gap:'8px',background:'#fff',borderRadius:'6px',padding:'7px 10px',border:'1px solid #e5e7eb'}}>
                                             <span style={{fontWeight:700,color:'#16a34a',minWidth:'56px'}}>${r.price.toFixed(2)}</span>
                                             <span style={{fontSize:'12px',color:'#6b7280',flex:1,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{r.retailer}</span>
-                                            <a href={r.url} target="_blank" rel="noreferrer" style={{fontSize:'12px',color:'#2563eb',flexShrink:0}}>View ↗</a>
+                                            {r.url && <a href={r.url} target="_blank" rel="noreferrer" style={{fontSize:'12px',color:'#2563eb',flexShrink:0}}>View ↗</a>}
                                             <button type="button" className="cr-act edit" style={{fontSize:'12px',padding:'2px 10px',flexShrink:0}}
                                               onClick={() => {
                                                 const inp = document.getElementById(`cap-${item.id}`);
@@ -5163,6 +5443,8 @@ function App() {
           <CampusesPanel supabase={supabase} onChanged={fetchCampuses} />
 
           <ReferenceTemplatesPanel supabase={supabase} />
+
+          <ReferencePricesPanel supabase={supabase} />
         </main>
       )}
 
@@ -5459,7 +5741,7 @@ function App() {
                                           <option value="">— Pick a template —</option>
                                           {itemTemplates.map(t => (
                                             <option key={t.id} value={t.id}>
-                                              {t.subcategory || t.category}{t.description ? ` · ${t.description.slice(0, 40)}` : ''}{(t.dim_w || t.dim_h) ? ` (${[t.dim_w,t.dim_d,t.dim_h].filter(Boolean).join('×')}")` : ''}
+                                              {t.subcategory || t.category}{t.description ? ` · ${t.description.slice(0, 40)}` : ''}{(t.dim_w || t.dim_h) ? ` (${[t.dim_w,t.dim_d,t.dim_h].filter(Boolean).join('×')}")` : ''}{t.weight_lbs ? ` ${t.weight_lbs} lb` : ''}
                                             </option>
                                           ))}
                                         </select>
