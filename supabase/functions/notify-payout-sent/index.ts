@@ -33,17 +33,33 @@ async function sendEmail(resendKey: string, to: string, subject: string, html: s
   return res.ok;
 }
 
+
+// ── Caller must be signed-in staff (functions are deployed with --no-verify-jwt) ──
+// Role comes from app_metadata (only the server can write it); user_metadata is user-editable, so it is ignored.
+const STAFF_ROLES = ["admin", "ambassador"];
+async function requireStaff(supabase: any, req: Request): Promise<string | null> {
+  const token = (req.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
+  if (!token) return "Unauthorized";
+  const { data } = await supabase.auth.getUser(token);
+  const user = data?.user;
+  if (!user) return "Unauthorized";
+  return STAFF_ROLES.includes(user.app_metadata?.role) ? null : "Forbidden";
+}
+
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
 
   try {
-    const { itemId } = await req.json();
-    if (!itemId) return new Response(JSON.stringify({ error: "itemId required" }), { status: 400, headers: CORS });
-
     const supabase = createClient(
       Deno.env.get("SUPABASE_URL")!,
       Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
     );
+
+    const denied = await requireStaff(supabase, req);
+    if (denied) return new Response(JSON.stringify({ error: denied }), { status: denied === "Unauthorized" ? 401 : 403, headers: CORS });
+
+    const { itemId } = await req.json();
+    if (!itemId) return new Response(JSON.stringify({ error: "itemId required" }), { status: 400, headers: CORS });
     const resendKey = Deno.env.get("RESEND_API_KEY");
     if (!resendKey) {
       console.error("RESEND_API_KEY not configured");
@@ -55,7 +71,7 @@ serve(async (req) => {
       .from("donation_items")
       .select(`
         id, item_description, shopify_payout, payout_percentage, payout_override,
-        payout_paid_date, agreement_type,
+        payout_paid, payout_paid_date, agreement_type,
         donation:donations(
           donor:donors(donor_name, donor_email)
         )
@@ -66,6 +82,12 @@ serve(async (req) => {
     if (itemErr || !item) {
       console.error("Item lookup failed:", itemErr);
       return new Response(JSON.stringify({ error: "Item not found" }), { status: 404, headers: CORS });
+    }
+
+    // Never tell a consignor they were paid unless the payout is actually marked paid
+    if (!item.payout_paid) {
+      console.log(`Item ${itemId} is not marked paid — skipping email`);
+      return new Response(JSON.stringify({ skipped: true, reason: "payout not marked paid" }), { status: 409, headers: CORS });
     }
 
     if (item.agreement_type !== "consignment") {
@@ -136,7 +158,7 @@ serve(async (req) => {
     const sent = await sendEmail(resendKey, donor.donor_email, "Your Campus Reclaimed Payout Has Been Sent!", html);
     console.log(`Payout email ${sent ? "sent" : "failed"} to ${donor.donor_email} for item ${itemId} ($${payoutStr})`);
 
-    return new Response(JSON.stringify({ success: sent, to: donor.donor_email, amount: payoutStr }), { headers: CORS });
+    return new Response(JSON.stringify({ success: sent }), { headers: CORS });
 
   } catch (err) {
     console.error("notify-payout-sent error:", err);

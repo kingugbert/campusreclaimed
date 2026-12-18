@@ -227,6 +227,9 @@ const PRICE_FIELDS = [
   { key: 'brand',       label: 'Brand',                   re: /^(brand|make|manufacturer)/i },
 ];
 
+// Role lives in app_metadata (server-only). user_metadata is a temporary fallback for accounts not yet migrated.
+const getUserRole = (user) => user?.app_metadata?.role || user?.user_metadata?.role || 'ambassador';
+
 function ReferencePricesPanel({ supabase }) {
   const [open, setOpen]       = React.useState(false);
   const [count, setCount]     = React.useState(null);
@@ -680,7 +683,7 @@ function App() {
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
       setSession(session);
-      setUserRole(session?.user?.user_metadata?.role || 'ambassador');
+      setUserRole(getUserRole(session?.user));
       setAuthLoading(false);
     });
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
@@ -689,7 +692,7 @@ function App() {
         setSession(session);
       } else {
         setSession(session);
-        setUserRole(session?.user?.user_metadata?.role || 'ambassador');
+        setUserRole(getUserRole(session?.user));
       }
     });
     return () => subscription.unsubscribe();

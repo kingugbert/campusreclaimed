@@ -43,8 +43,9 @@ serve(async (req) => {
     const { data: { user: caller }, error: authErr } = await callerClient.auth.getUser();
     if (authErr || !caller) return json({ error: "Unauthorized" }, 401);
 
-    // Only admin role may call this function
-    const role = caller.user_metadata?.role;
+    // Only admin role may call this function.
+    // app_metadata can only be written by the server; user_metadata is editable by the user, so it must not be trusted here.
+    const role = caller.app_metadata?.role;
     if (role !== 'admin') return json({ error: "Forbidden — admin only" }, 403);
 
     // ── Admin client (service role, bypasses RLS) ─────────────
@@ -63,7 +64,8 @@ serve(async (req) => {
         email,
         password,
         email_confirm: true,          // skip confirmation email
-        user_metadata: { role: "ambassador", full_name: name },
+        app_metadata:  { role: "ambassador" },                      // authoritative (server-only)
+        user_metadata: { role: "ambassador", full_name: name },     // kept for the app's role lookup and display name
       });
       if (createErr) return json({ error: createErr.message }, 400);
 

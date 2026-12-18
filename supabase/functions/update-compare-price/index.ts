@@ -26,6 +26,19 @@ async function getShopifyAccessToken(shopifyStore: string): Promise<string> {
   return (await res.json()).access_token;
 }
 
+
+// ── Caller must be signed-in staff (functions are deployed with --no-verify-jwt) ──
+// Role comes from app_metadata (only the server can write it); user_metadata is user-editable, so it is ignored.
+const STAFF_ROLES = ["admin", "ambassador"];
+async function requireStaff(supabase: any, req: Request): Promise<string | null> {
+  const token = (req.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
+  if (!token) return "Unauthorized";
+  const { data } = await supabase.auth.getUser(token);
+  const user = data?.user;
+  if (!user) return "Unauthorized";
+  return STAFF_ROLES.includes(user.app_metadata?.role) ? null : "Forbidden";
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
 
@@ -37,6 +50,10 @@ Deno.serve(async (req) => {
     if (!shopifyStore) return json({ error: "SHOPIFY_STORE_DOMAIN not configured" }, 500);
 
     const supabase = createClient(supabaseUrl, serviceKey);
+
+    const denied = await requireStaff(supabase, req);
+    if (denied) return json({ error: denied }, denied === "Unauthorized" ? 401 : 403);
+
     const body = await req.json();
     const { itemId, compareAtPrice } = body;
 
